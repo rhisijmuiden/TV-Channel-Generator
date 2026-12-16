@@ -865,7 +865,9 @@
     box: { label: 'Box', w: 600, h: 300, defaults: { background: 'rgba(0,0,0,0.5)', radius: 16 } },
   };
   // Kinds of feed (Media management → Feeds); calendars feed agenda elements, social feeds social elements.
-  const FEED_KINDS = { rss: 'RSS', ical: 'iCal', outlook: 'Outlook', instagram: 'Instagram', facebook: 'Facebook' };
+  const FEED_KINDS = { rss: 'RSS', ical: 'iCal', outlook: 'Outlook', instagram: 'Instagram', facebook: 'Facebook', combined: 'Combined' };
+  const RSS_LAYOUTS = [['list', 'List: photo beside the text'], ['grid', 'Grid of cards'], ['single', 'One item at a time, photo full size'], ['split', 'Split: photo and full story side by side'],
+    ['featured', 'Featured: lead story with headlines beside it'], ['headlines', 'Headlines: numbered list, no photos'], ['scroll', 'Scroll: all items moving up']];
   const CALENDAR_KINDS = ['ical', 'outlook'];
   const SOCIAL_KINDS = ['instagram', 'facebook'];
   const TRANSIT_MODES = [['train', 'Train'], ['metro', 'Metro'], ['tram', 'Tram'], ['bus', 'Bus'], ['ferry', 'Ferry']];
@@ -1288,7 +1290,7 @@
             field('Background image or video', mediaPicker(sl, 'backgroundMediaId', 'any', () => { changed(); renderProps(); }), { wide: true }),
             h('label', { class: 'check wide' }, bind(sl, 'hideOverlays', changed, 'checkbox'), 'Hide overlays on this scene')),
           h('h3', null, 'RSS template'),
-          h('p', { class: 'hint' }, 'Link a feed to turn this scene into a template: it is shown once per feed item. Use {{title}}, {{description}}, {{date}} and {{feed}} in text, and an image set to "Feed item image".'),
+          h('p', { class: 'hint' }, 'Link a feed to turn this scene into a template: it is shown once per feed item. Use {{title}}, {{description}}, {{content}} (full text), {{date}}, {{day}}, {{time}}, {{ago}}, {{author}}, {{category}}, {{feed}} and {{source}} in text, {{link}} in a QR code, and an image set to "Feed item image".'),
           h('div', { class: 'fields' },
             field('Feed', bind(sl, 'feedId', () => { feedPreview = {}; changedSide(); }, 'select', { options: [['', 'None (plain scene)'], ...feeds.map((f) => [f.id, feedLabel(f)])] }), { wide: true }),
             field('Number of items', bind(sl, 'feedMaxItems', changed, 'number', { min: 1, max: 50, placeholder: '5' }))),
@@ -1441,7 +1443,7 @@
       switch (e.type) {
         case 'text':
           out.push(h('div', { class: 'fields' },
-            field('Text', bind(e, 'text', changed, 'textarea'), { wide: true, hint: 'In an RSS scene: {{title}}, {{description}}, {{date}}, {{feed}}' }),
+            field('Text', bind(e, 'text', changed, 'textarea'), { wide: true, hint: 'In an RSS scene: {{title}}, {{description}}, {{content}}, {{date}}, {{day}}, {{time}}, {{ago}}, {{author}}, {{category}}, {{feed}}, {{source}}' }),
             ...fontFields(48),
             field('Align', bind(e, 'align', changed, 'select', { options: [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']] })),
             field('Vertical', bind(e, 'valign', changed, 'select', { options: [['top', 'Top'], ['middle', 'Middle'], ['bottom', 'Bottom']] })),
@@ -1483,30 +1485,62 @@
           break;
         case 'rss': {
           const feed = feeds.find((f) => f.id === e.feedId);
+          const L = e.layout || 'list';
+          const one = L === 'single' || L === 'split';
+          const check = (key, label, dflt = false) => h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: dflt ? e[key] !== false : !!e[key], onchange: (ev) => { e[key] = ev.target.checked; changed(); } }), label);
+          const checkR = (key, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!e[key], onchange: (ev) => { e[key] = ev.target.checked; rerender(); } }), label);
           out.push(h('div', { class: 'fields' },
-            field('Feed', bind(e, 'feedId', () => { feedPreview = {}; rerender(); renderSide(); }, 'select', { options: feedOptions }), { wide: true, hint: feed ? `This feed shows its ${feed.maxItems || 10} newest items (set under Media management → Feeds).` : 'Add feeds under Media management → Feeds.' }),
-            field('Layout', bind(e, 'layout', rerender, 'select', { options: [['list', 'List: photo left, text right'], ['grid', 'Grid of cards'], ['single', 'One item at a time, photo full size']] }), { wide: true }),
-            e.layout === 'single' ? null : field('Items per page', bind(e, 'perPage', changed, 'number', { min: 1, max: 24, placeholder: e.layout === 'grid' ? '6' : '4' })),
-            e.layout === 'grid' ? field('Columns', bind(e, 'columns', changed, 'number', { min: 1, max: 8, placeholder: '3' })) : null,
-            field(e.layout === 'single' ? 'Each item (s)' : 'Each page (s)', bind(e, 'interval', changed, 'number', { min: 2, placeholder: '8' })),
+            field('Feed', bind(e, 'feedId', () => { feedPreview = {}; rerender(); renderSide(); }, 'select', { options: feedOptions }), { wide: true, hint: feed ? `This feed shows its ${feed.maxItems || 10} newest items (set under Media management → Feeds, where you can also filter them).` : 'Add feeds under Media management → Feeds.' }),
+            field('Layout', bind(e, 'layout', rerender, 'select', { options: RSS_LAYOUTS }), { wide: true }),
+            one || L === 'scroll' ? null : field(L === 'featured' ? 'Stories per page' : 'Items per page', bind(e, 'perPage', changed, 'number', { min: L === 'featured' ? 2 : 1, max: 24, placeholder: { grid: '6', headlines: '6' }[L] || '4' })),
+            L === 'grid' ? field('Columns', bind(e, 'columns', changed, 'number', { min: 1, max: 8, placeholder: '3' })) : null,
+            L === 'scroll'
+              ? field('Scroll speed (px/s)', bind(e, 'speed', changed, 'number', { min: 10, max: 600, placeholder: '60' }))
+              : field(one ? 'Each item (s)' : 'Each page (s)', bind(e, 'interval', changed, 'number', { min: 2, placeholder: '8' })),
             field('Show at most', bind(e, 'maxItems', changed, 'number', { min: 1, placeholder: 'all' }), { hint: 'Fewer than the feed setting, if you like.' }),
-            h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: e.showImage !== false, onchange: (ev) => { e.showImage = ev.target.checked; changed(); } }), 'Photos'),
-            h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: e.showDescription !== false, onchange: (ev) => { e.showDescription = ev.target.checked; changed(); } }), 'Text'),
-            h('label', { class: 'check' }, bind(e, 'showDate', changed, 'checkbox'), 'Date'),
-            field('Text lines', bind(e, 'descLines', changed, 'number', { min: 1, max: 12, placeholder: e.layout === 'single' ? '4' : '2' })),
+            L === 'scroll' ? null : field('Transition', bind(e, 'transition', changed, 'select', { options: [['fade', 'Fade'], ['slide', 'Slide in'], ['up', 'Rise up'], ['zoom', 'Zoom'], ['none', 'None (cut)']] })),
+            L === 'list' || L === 'split' ? field('Photo position', bind(e, 'imagePosition', changed, 'select', { options: L === 'list' ? [['left', 'Left'], ['right', 'Right'], ['alternate', 'Alternating']] : [['left', 'Left'], ['right', 'Right']] })) : null,
+            ['list', 'split', 'scroll'].includes(L) ? field('Photo width (%)', bind(e, 'imageSize', changed, 'number', { min: 10, max: 80, placeholder: L === 'split' ? '50' : '32' })) : null),
+          h('h3', null, 'What to show'),
+          h('div', { class: 'fields' },
+            L === 'headlines' ? check('numbered', 'Numbers', true) : check('showImage', 'Photos', true),
+            check('showDescription', 'Text', L !== 'headlines'),
+            checkR('showDate', 'Date'),
+            check('showSource', 'Feed name'),
+            check('showAuthor', 'Author'),
+            check('showCategory', 'Category'),
+            one || L === 'featured' ? checkR('showQr', 'QR code to the story') : null,
+            L === 'split' ? check('fullText', 'Full story text') : null,
+            L === 'scroll' ? null : check('showProgress', 'Progress bar'),
+            one || L === 'featured' ? check('kenBurns', 'Slow zoom on photos') : null,
+            e.showDate ? field('Date as', bind(e, 'dateFormat', changed, 'select', { options: [['datetime', 'Date and time'], ['date', 'Date'], ['time', 'Time'], ['relative', 'How long ago ("2 hours ago")']] })) : null,
+            e.showQr && (one || L === 'featured') ? field('QR caption', bind(e, 'qrCaption', changed, 'text', { placeholder: 'Read more' })) : null,
+            field('Title lines', bind(e, 'titleLines', changed, 'number', { min: 1, max: 6, placeholder: L === 'headlines' ? '1' : '2' })),
+            field('Text lines', bind(e, 'descLines', changed, 'number', { min: 1, max: 30, placeholder: L === 'split' ? '8' : L === 'single' ? '4' : '2' }))),
+          h('h3', null, 'Style'),
+          h('div', { class: 'fields' },
             field('Title size (px)', bind(e, 'fontSize', changed, 'number', { min: 8, placeholder: '40' })),
             field('Spacing (px)', bind(e, 'gap', changed, 'number', { min: 0, placeholder: '20' })),
             field('Text colour', bind(e, 'color', changed, 'color', { fallback: '#ffffff' }), { wide: true }),
+            field('Accent colour', bind(e, 'accent', changed, 'color', { fallback: '#4f8cff' }), { wide: true, hint: 'Categories, numbers, feed names and the progress bar.' }),
             field('Card background', bind(e, 'cardBackground', changed, 'color'), { wide: true, hint: 'rgba(0,0,0,0.45) gives see-through cards' }),
+            field('Photo fit', bind(e, 'imageFit', changed, 'select', { options: [['cover', 'Fill (crop)'], ['contain', 'Whole photo']] })),
+            field('Alignment', bind(e, 'align', changed, 'select', { options: [['left', 'Left'], ['center', 'Centre']] })),
             field('Font family', bind(e, 'fontFamily', changed, 'text', { placeholder: 'DejaVu Sans' }), { wide: true })),
-          h('p', { class: 'hint' }, 'Pages through the items when they do not all fit, and picks up new items every round. Set the scene to "When the media has played" to move on after the last page.'));
+          h('p', { class: 'hint' }, L === 'scroll'
+            ? 'Scrolls through every item once, then starts over with fresh items. Set the scene to "When the media has played" to move on after one full scroll.'
+            : 'Pages through the items when they do not all fit, and picks up new items every round. Set the scene to "When the media has played" to move on after the last page.'));
           break;
         }
         case 'ticker':
           out.push(h('div', { class: 'fields' },
             field('Source', bind(e, 'source', rerender, 'select', { options: [['text', 'Own text'], ['feed', 'RSS feed headlines']] }), { wide: true }),
             e.source === 'feed'
-              ? [field('Feed', bind(e, 'feedId', changed, 'select', { options: feedOptions }), { wide: true }), field('Headlines', bind(e, 'maxItems', changed, 'number', { min: 1, placeholder: '15' }))]
+              ? [field('Feed', bind(e, 'feedId', changed, 'select', { options: feedOptions }), { wide: true }), field('Headlines', bind(e, 'maxItems', changed, 'number', { min: 1, placeholder: '15' })),
+                field('Before each headline', bind(e, 'tickerDate', changed, 'select', { options: [['', 'Nothing'], ['time', 'Time (14:05)'], ['relative', 'How long ago']] })),
+                h('label', { class: 'check' }, bind(e, 'tickerSource', changed, 'checkbox'), 'Feed name'),
+                h('label', { class: 'check' }, bind(e, 'tickerText', changed, 'checkbox'), 'First sentence of the text')]
               : field('Lines (one message per line)', bind(e, 'text', changed, 'textarea'), { wide: true }),
             field('Speed (px/s)', bind(e, 'speed', changed, 'number', { min: 10, placeholder: '150' })),
             field('Separator', bind(e, 'separator', changed, 'text', { placeholder: '•' })),
@@ -1882,7 +1916,10 @@
   async function pageFeeds(main) {
     const [feeds, accounts] = await Promise.all([GET('/api/feeds'), GET('/api/accounts').catch(() => [])]);
     const fbAccounts = accounts.filter((a) => a.provider === 'facebook');
-    const source = (f) => ({ rss: f.url, ical: f.url, outlook: f.mailbox, instagram: 'Instagram account', facebook: `Facebook page${f.pageName ? `: ${f.pageName}` : ''}` }[f.kind || 'rss'] || '');
+    const nameOf = (id) => (feeds.find((x) => x.id === id) || {}).name;
+    const source = (f) => ({ rss: f.url, ical: f.url, outlook: f.mailbox, instagram: 'Instagram account', facebook: `Facebook page${f.pageName ? `: ${f.pageName}` : ''}`,
+      combined: (f.feedIds || []).map(nameOf).filter(Boolean).join(' + ') }[f.kind || 'rss'] || '');
+    const hasFilters = (f) => !!(String(f.include || '').trim() || String(f.exclude || '').trim() || f.maxAgeHours || f.requireImage);
     const when = (i) => (i.allDay ? i.date : new Date(i.date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
     const edit = (feed) => {
       const data = feed ? clone(feed) : { kind: 'rss', name: '', url: '', refreshMinutes: 10, maxItems: 10 };
@@ -1911,16 +1948,36 @@
               ? field('Facebook account', bind(data, 'accountId', () => { data.pageId = null; loadPages(); }, 'select', { options: [['', '— choose an account —'], ...fbAccounts.map((a) => [a.id, a.name])] }), { wide: true })
               : h('p', { class: 'hint wide' }, 'Link a Facebook account first under Outputs → Linked accounts.'),
             data.accountId ? field('Page', pages ? bind(data, 'pageId', () => { data.pageName = (pages.find((p) => p.id === data.pageId) || {}).name || ''; }, 'select', { options: [['', '— choose a page —'], ...pages.map((p) => [p.id, p.name])] }) : h('p', { class: 'muted' }, 'Loading pages…'), { wide: true }) : null],
+          // A combined feed merges RSS and social feeds (not calendars or other combined feeds), newest first.
+          combined: [(() => {
+            const options = feeds.filter((f) => f.id !== data.id && !CALENDAR_KINDS.includes(f.kind) && f.kind !== 'combined');
+            data.feedIds = Array.isArray(data.feedIds) ? data.feedIds : [];
+            return field('Feeds to combine', options.length ? h('div', { class: 'stack', style: { gap: '6px' } }, options.map((f) => h('label', { class: 'check' },
+              h('input', { type: 'checkbox', checked: data.feedIds.includes(f.id), onchange: (ev) => { data.feedIds = ev.target.checked ? [...data.feedIds, f.id] : data.feedIds.filter((x) => x !== f.id); } }),
+              `${f.name} (${FEED_KINDS[f.kind || 'rss']})`))) : h('p', { class: 'muted' }, 'Add some RSS or social feeds first.'),
+            { wide: true, hint: 'Every feed keeps its own filters and number of items. The newest items of all of them come first, with the name of the feed they came from.' });
+          })()],
         }[kind];
+        // Filters work on every type; age and order only on feeds that are not calendars.
+        const filters = [
+          h('h3', { class: 'wide', style: { margin: '10px 0 0' } }, 'Filter and order'),
+          field('Only items with', bind(data, 'include', () => {}, 'textarea', { placeholder: 'e.g. Amsterdam, football' }), { hint: 'Keywords, separated by commas. Empty: every item.' }),
+          field('Leave out items with', bind(data, 'exclude', () => {}, 'textarea', { placeholder: 'e.g. advertorial, sponsored' }), { hint: 'Matches title, text, author and categories.' }),
+          calendar ? null : field('Not older than (hours)', bind(data, 'maxAgeHours', () => {}, 'number', { min: 1, max: 8784, placeholder: 'any age' })),
+          calendar ? null : field('Order', bind(data, 'sort', () => {}, 'select', { options: [['', kind === 'combined' ? 'Newest first' : 'As the feed gives them'], ['newest', 'Newest first'], ['feed', 'As the feed gives them']] })),
+          h('label', { class: 'check' }, bind(data, 'requireImage', () => {}, 'checkbox'), 'Only items with a photo'),
+          SOCIAL_KINDS.includes(kind) || calendar ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: data.dedupe !== false, onchange: (ev) => { data.dedupe = ev.target.checked; } }), 'Skip items with the same title'),
+        ];
         put(body,
           h('div', { class: 'fields' },
-            field('Type', bind(data, 'kind', draw, 'select', { options: Object.entries({ rss: 'RSS or Atom feed', ical: 'Calendar: iCal link (Google, Outlook, …)', outlook: 'Calendar: Outlook / Exchange mailbox or room', instagram: 'Instagram account', facebook: 'Facebook page' }) }), { wide: true }),
+            field('Type', bind(data, 'kind', draw, 'select', { options: Object.entries({ rss: 'RSS or Atom feed', ical: 'Calendar: iCal link (Google, Outlook, …)', outlook: 'Calendar: Outlook / Exchange mailbox or room', instagram: 'Instagram account', facebook: 'Facebook page', combined: 'Combined: several feeds in one' }) }), { wide: true }),
             field('Name', bind(data, 'name', () => {}), { wide: true }),
             ...fields,
             field('Refresh every (minutes)', bind(data, 'refreshMinutes', () => {}, 'number', { min: 1, placeholder: '10' })),
             field(calendar ? 'Appointments' : SOCIAL_KINDS.includes(kind) ? 'Number of posts' : 'Number of items', bind(data, 'maxItems', () => {}, 'number', { min: 1, max: 100, placeholder: '10' }),
               { hint: calendar ? 'The most appointments any element shows.' : 'How many of the newest items scenes, tickers and elements show.' }),
-            calendar ? field('Days ahead', bind(data, 'daysAhead', () => {}, 'number', { min: 1, max: 366, placeholder: '14' })) : null),
+            calendar ? field('Days ahead', bind(data, 'daysAhead', () => {}, 'number', { min: 1, max: 366, placeholder: '14' })) : null,
+            ...filters),
           previewBox);
       };
       if (data.kind === 'facebook' && data.accountId) loadPages();
@@ -1939,10 +1996,13 @@
             data.hasAccessToken = saved.hasAccessToken;
             const res = await GET(`/api/feeds/${saved.id}/items?force=1`);
             put(previewBox,
-              res.error ? h('div', { class: 'badge err' }, res.error) : h('div', { class: 'badge ok' }, `Showing ${res.items.length} of ${res.total ?? res.items.length} items`),
+              res.error ? h('div', { class: 'badge err' }, res.error) : h('div', { class: 'badge ok' }, `Showing ${res.items.length} of ${res.total ?? res.items.length} items`
+                + (res.fetched > (res.total ?? 0) ? ` · ${res.fetched - res.total} filtered out` : '')),
               ...res.items.slice(0, 6).map((i) => h('div', { class: 'feed-preview-item' },
                 CALENDAR_KINDS.includes(saved.kind) ? h('div', { class: 'feed-noimg' }, when(i)) : i.image ? h('img', { src: i.image, alt: '', loading: 'lazy' }) : h('div', { class: 'feed-noimg' }, 'No photo'),
-                h('div', null, h('b', null, i.title || ''), h('div', { class: 'muted' }, (i.location || i.description || '').slice(0, 160))))));
+                h('div', null, h('b', null, i.title || ''), h('div', { class: 'muted' }, (i.location || i.description || '').slice(0, 160)),
+                  [i.source, i.author, ...(i.categories || []).slice(0, 3)].filter(Boolean).length
+                    ? h('div', { class: 'muted', style: { fontSize: '12px' } }, [i.source, i.author, ...(i.categories || []).slice(0, 3)].filter(Boolean).join(' · ')) : null))));
           } catch (err) { put(previewBox, h('div', { class: 'badge err' }, err.message)); }
         } }, 'Save and test'),
         h('button', { onclick: () => { close(); if (feed) route(); } }, 'Cancel'),
@@ -1955,7 +2015,8 @@
       h('p', { class: 'muted' }, 'RSS feeds, calendars and social media accounts. Show them with the RSS feed, Agenda and Social feed elements, repeat a scene once per item (scene template), or use them as ticker headlines.'),
       feeds.length ? h('div', { class: 'card' }, h('table', null,
         h('tr', null, h('th', null, 'Name'), h('th', null, 'Type'), h('th', null, 'Source'), h('th', null, 'Items'), h('th', null, 'Refresh'), h('th', null, '')),
-        feeds.map((f) => h('tr', null, h('td', null, f.name), h('td', null, h('span', { class: 'badge' }, FEED_KINDS[f.kind || 'rss'])), h('td', { class: 'muted' }, source(f)),
+        feeds.map((f) => h('tr', null, h('td', null, f.name, hasFilters(f) ? h('span', { class: 'badge', style: { marginLeft: '8px' }, title: 'This feed filters its items' }, 'Filtered') : null),
+          h('td', null, h('span', { class: 'badge' }, FEED_KINDS[f.kind || 'rss'])), h('td', { class: 'muted' }, source(f)),
           h('td', null, String(f.maxItems || 10)), h('td', null, `${f.refreshMinutes || 10} min`),
           h('td', { style: { textAlign: 'right' } },
             h('button', { onclick: () => edit(f) }, 'Edit'), ' ',
@@ -2819,7 +2880,7 @@
           const found = await GET(`/api/sso/directory?q=${encodeURIComponent(q.value)}`);
           put(list, found.length ? found.map((x) => h('div', { class: 'entra-row' },
             h('div', { class: 'avatar' }, (x.name || '?').split(' ').map((w) => w[0]).slice(0, 2).join('')),
-            h('div', { style: { flex: 1, minWidth: 0 } }, h('b', null, x.name), h('div', { class: 'muted small' }, x.email, x.jobTitle ? ` · ${x.jobTitle}` : '')),
+            h('div', { style: { flex: 1, minWidth: 0 } }, h('b', null, x.name), h('div', { class: 'muted', style: { fontSize: '12px' } }, x.email, x.jobTitle ? ` · ${x.jobTitle}` : '')),
             x.exists ? h('span', { class: 'badge ok' }, 'Added') : h('button', { class: 'small', onclick: async (ev) => {
               try {
                 await POST('/api/users', { username: x.email, displayName: x.name, email: x.email, authMethod: 'sso', ssoOid: x.id, role: role.role, permissions: role.permissions });
@@ -2847,12 +2908,12 @@
         h('thead', null, h('tr', null, h('th', null, 'User'), h('th', null, 'Role'), h('th', null, 'Can change'), h('th', null, 'Sign-in'), h('th', null, 'Two-step'), h('th', null, 'Last login'), h('th'))),
         h('tbody', null, users.map((u) => h('tr', { class: u.disabled ? 'disabled' : '' },
           h('td', null, h('b', null, u.displayName || u.username), u.id === me.user.id ? h('span', { class: 'badge', style: { marginLeft: '6px' } }, 'you') : null,
-            h('div', { class: 'muted small' }, [u.displayName ? u.username : null, u.email && u.email !== u.username ? u.email : null].filter(Boolean).join(' · '))),
+            h('div', { class: 'muted', style: { fontSize: '12px' } }, [u.displayName ? u.username : null, u.email && u.email !== u.username ? u.email : null].filter(Boolean).join(' · '))),
           h('td', null, h('span', { class: `badge role-${u.role}` }, ROLE_LABELS[u.role]), u.disabled ? h('span', { class: 'badge err', style: { marginLeft: '6px' } }, 'Disabled') : null),
           h('td', { class: 'small' }, u.role === 'admin' ? 'Everything' : u.role === 'readonly' ? h('span', { class: 'muted' }, 'Nothing') : (Object.entries(u.permissions).filter(([, v]) => v).map(([k]) => k[0].toUpperCase() + k.slice(1)).join(', ') || h('span', { class: 'muted' }, 'Nothing'))),
           h('td', null, u.authMethod === 'sso' ? h('span', { class: 'row', style: { gap: '6px', flexWrap: 'nowrap' } }, msLogo(), 'Microsoft') : 'Password'),
-          h('td', null, u.authMethod === 'sso' ? h('span', { class: 'muted small' }, 'Via Microsoft') : u.mfaEnabled ? h('span', { class: 'badge ok' }, 'On') : u.mfaRequired ? h('span', { class: 'badge warn' }, 'Required, not set up') : h('span', { class: 'muted small' }, 'Off')),
-          h('td', { class: 'muted small' }, ago(u.lastLoginAt)),
+          h('td', null, u.authMethod === 'sso' ? h('span', { class: 'muted', style: { fontSize: '12px' } }, 'Via Microsoft') : u.mfaEnabled ? h('span', { class: 'badge ok' }, 'On') : u.mfaRequired ? h('span', { class: 'badge warn' }, 'Required, not set up') : h('span', { class: 'muted small' }, 'Off')),
+          h('td', { class: 'muted', style: { fontSize: '12px' } }, ago(u.lastLoginAt)),
           h('td', { style: { textAlign: 'right', whiteSpace: 'nowrap' } },
             h('button', { class: 'small', onclick: () => edit(u) }, 'Edit'), ' ',
             u.id === me.user.id ? null : h('button', { class: 'small ghost', onclick: async () => { if (await confirmBox(`Delete user "${u.username}"?`)) { await DEL(`/api/users/${u.id}`).catch(fail); route(); } } }, 'Delete'))))))));
@@ -2931,8 +2992,8 @@
       try { await PUT(`/api/users/${u.id}`, { mfaRequired: on }); u.mfaRequired = on; toast(`${u.displayName || u.username}: two-step verification ${on ? 'required' : 'no longer required'}`, 'ok'); } catch (err) { fail(err); route(); }
     };
     const mfaRows = local.map((u) => h('tr', null,
-      h('td', null, h('b', null, u.displayName || u.username), h('div', { class: 'muted small' }, ROLE_LABELS[u.role])),
-      h('td', null, u.mfaEnabled ? h('span', { class: 'badge ok' }, 'Set up') : h('span', { class: 'muted small' }, u.mfaRequired ? 'Sets it up at next login' : 'Not set up')),
+      h('td', null, h('b', null, u.displayName || u.username), h('div', { class: 'muted', style: { fontSize: '12px' } }, ROLE_LABELS[u.role])),
+      h('td', null, u.mfaEnabled ? h('span', { class: 'badge ok' }, 'Set up') : h('span', { class: 'muted', style: { fontSize: '12px' } }, u.mfaRequired ? 'Sets it up at next login' : 'Not set up')),
       h('td', null, h('label', { class: 'switch', title: 'Required' }, h('input', { type: 'checkbox', checked: u.mfaRequired, onchange: (e) => setRequired(u, e.target.checked) }), h('span'))),
       h('td', { style: { textAlign: 'right' } }, u.mfaEnabled ? h('button', { class: 'small ghost', onclick: async () => { if (await confirmBox(`Reset two-step verification of ${u.username}? Their authenticator app stops working for Beeldkrant.`)) { await POST(`/api/users/${u.id}/mfa/reset`).catch(fail); route(); } } }, 'Reset') : null)));
     main.append(h('h1', null, 'Security'),

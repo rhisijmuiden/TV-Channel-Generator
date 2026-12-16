@@ -31,13 +31,36 @@
     try { return new Intl.DateTimeFormat(ctx.locale || 'en-GB', { timeZone: ctx.timezone, ...opts }).format(date); } catch { return date.toLocaleString(); }
   }
 
-  // Replaces {{title}}, {{description}}, {{date}}, {{feed}} with values from the current feed item.
+  // "5 minutes ago", "yesterday", "3 days ago" in the date language under Settings.
+  function ago(ctx, date) {
+    try {
+      const rel = new Intl.RelativeTimeFormat(ctx.locale || 'en-GB', { numeric: 'auto' });
+      const min = Math.round((date.getTime() - Date.now()) / 60000);
+      if (Math.abs(min) < 60) return rel.format(min, 'minute');
+      if (Math.abs(min) < 48 * 60) return rel.format(Math.round(min / 60), 'hour');
+      return rel.format(Math.round(min / 1440), 'day');
+    } catch { return fmtDate(ctx, date, { dateStyle: 'medium' }); }
+  }
+
+  // Replaces {{title}}, {{description}}, {{date}}, {{feed}} and the other item fields below with values
+  // from the current feed item (in an RSS scene).
   function fill(text, ctx) {
     const item = ctx.item || {};
+    const date = item.date ? new Date(item.date) : null;
+    const ok = date && !Number.isNaN(date.getTime());
     return String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, key) => {
-      if (key === 'date') return item.date ? fmtDate(ctx, new Date(item.date), { dateStyle: 'medium', timeStyle: 'short' }) : '';
-      if (key === 'feed') return item.feedTitle || '';
-      return item[key] != null ? String(item[key]) : '';
+      switch (key) {
+        case 'date': return ok ? fmtDate(ctx, date, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+        case 'day': return ok ? fmtDate(ctx, date, { dateStyle: 'long' }) : '';
+        case 'time': return ok ? fmtDate(ctx, date, { timeStyle: 'short' }) : '';
+        case 'ago': return ok ? ago(ctx, date) : '';
+        case 'feed': return item.feedTitle || '';
+        case 'source': return item.source || item.feedTitle || '';
+        case 'category': return (item.categories || [])[0] || '';
+        case 'categories': return (item.categories || []).join(', ');
+        case 'content': return item.content || item.description || '';
+        default: return item[key] != null && typeof item[key] !== 'object' ? String(item[key]) : '';
+      }
     });
   }
 
@@ -64,6 +87,8 @@
   }
 
   // A small label on carousels in the editor, which shows only the first item.
+  const RSS_LAYOUTS = ['list', 'grid', 'single', 'split', 'featured', 'headlines', 'scroll'];
+
   function badge(text) {
     return el('div', 'carousel-badge', text);
   }
@@ -465,41 +490,124 @@
       return { node: b, done };
     },
 
-    // A whole RSS feed with photos and text: as a list, a grid of cards, or one item at a time.
-    // Pages through the items when they do not all fit.
+    // A whole RSS feed with photos and text, page by page, in one of these layouts:
+    //   list       photo beside the text (left, right or alternating)
+    //   grid       cards in columns
+    //   single     one item at a time, photo full size
+    //   split      one item at a time, photo on one half and the full story on the other
+    //   featured   a big lead story with the next headlines beside it
+    //   headlines  a numbered list of headlines without photos
+    //   scroll     every item in one column that scrolls up slowly
     rss(e, ctx) {
       const b = box(e);
       b.style.background = e.background || 'transparent';
-      const wrap = el('div', `rss rss-${e.layout || 'list'}`);
-      Object.assign(wrap.style, { color: e.color || '#ffffff', fontFamily: e.fontFamily || '' });
+      const social = e.type === 'social';
+      const layout = RSS_LAYOUTS.includes(e.layout) ? e.layout : (social ? 'single' : 'list');
+      const wrap = el('div', `rss rss-${layout}${e.kenBurns ? ' rss-kb' : ''}`);
+      Object.assign(wrap.style, { color: e.color || '#ffffff', fontFamily: e.fontFamily || '', textAlign: e.align === 'center' ? 'center' : '' });
       wrap.style.setProperty('--rss-title', `${Number(e.fontSize) || 40}px`);
       wrap.style.setProperty('--rss-card', e.cardBackground || 'rgba(0,0,0,0.45)');
       wrap.style.setProperty('--rss-gap', `${Number(e.gap ?? 20)}px`);
+      b.style.setProperty('--rss-accent', e.accent || '#4f8cff');
+      wrap.style.setProperty('--rss-title-lines', String(Number(e.titleLines) || (layout === 'headlines' ? 1 : 2)));
+      wrap.style.setProperty('--rss-img-w', `${Math.min(80, Math.max(10, Number(e.imageSize) || (layout === 'split' ? 50 : 32)))}%`);
       b.appendChild(wrap);
-      if (!e.feedId) { if (ctx.editor) wrap.appendChild(el('div', 'placeholder', e.type === 'social' ? 'Choose an Instagram or Facebook feed' : 'Choose a feed')); return { node: b, done: null }; }
-      const social = e.type === 'social';
-      const layout = e.layout || (social ? 'single' : 'list');
-      const perPage = layout === 'single' ? 1 : Math.max(1, Number(e.perPage) || (layout === 'grid' ? 6 : 4));
+      if (!e.feedId) { if (ctx.editor) wrap.appendChild(el('div', 'placeholder', social ? 'Choose an Instagram or Facebook feed' : 'Choose a feed')); return { node: b, done: null }; }
+      const ONE = ['single', 'split'];
+      const perPage = ONE.includes(layout) ? 1 : layout === 'scroll' ? Infinity
+        : Math.max(1, Number(e.perPage) || ({ grid: 6, headlines: 6, featured: 4 }[layout] || 4));
       if (layout === 'grid') wrap.style.gridTemplateColumns = `repeat(${Math.max(1, Number(e.columns) || 3)}, 1fr)`;
-      const card = (item) => {
-        const c = el('div', 'rss-item');
-        if (e.showImage !== false && item.image) {
-          const im = el('img', 'rss-img');
-          im.src = item.image;
-          im.onerror = () => im.remove();
-          c.appendChild(im);
-        }
+      const seconds = Math.max(2, Number(e.interval) || 8);
+      const when = (iso) => {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '';
+        const f = e.dateFormat || 'datetime';
+        if (f === 'relative') return ago(ctx, d);
+        return fmtDate(ctx, d, f === 'date' ? { dateStyle: 'long' } : f === 'time' ? { timeStyle: 'short' } : { dateStyle: 'medium', timeStyle: 'short' });
+      };
+      const qr = (item, cls) => {
+        if (!e.showQr || !/^https?:\/\//i.test(item.link || '')) return null; // no javascript:, tel: or other links from calendars
+        const q = el('div', `rss-qr ${cls || ''}`);
+        const img = el('img');
+        img.alt = '';
+        img.src = `${base}/api/player/qr?${new URLSearchParams({ text: item.link.slice(0, 1500), fg: '#000000', bg: '#ffffff', margin: '1' })}`;
+        q.appendChild(img);
+        if (e.qrCaption !== '') q.appendChild(el('div', 'rss-qr-cap', e.qrCaption || 'Read more'));
+        return q;
+      };
+      const image = (item, cls) => {
+        if (e.showImage === false || !item.image) return null;
+        const holder = el('div', `rss-img ${cls || ''}`);
+        const im = el('img');
+        im.alt = '';
+        im.src = item.image;
+        im.onerror = () => holder.remove();
+        if (e.imageFit === 'contain') im.style.objectFit = 'contain';
+        holder.appendChild(im);
+        return holder;
+      };
+      const meta = (item) => {
+        const parts = [];
+        if (e.showSource && (item.source || item.feedTitle)) parts.push(el('span', 'rss-src', item.source || item.feedTitle));
+        if (e.showAuthor && item.author) parts.push(el('span', null, item.author));
+        if (e.showDate && item.date) { const w = when(item.date); if (w) parts.push(el('span', null, w)); }
+        if (!parts.length) return null;
+        const m = el('div', 'rss-date');
+        parts.forEach((p, i) => { if (i) m.appendChild(el('span', 'rss-dot', '·')); m.appendChild(p); });
+        return m;
+      };
+      // descLines: how many lines of text; 'full' layouts (split) may show the whole story.
+      const textBlock = (item, { lines, big, full } = {}) => {
         const t = el('div', 'rss-text');
-        if (social && e.showSource !== false && item.feedTitle) t.appendChild(el('div', 'rss-source', item.feedTitle));
-        if (!social) t.appendChild(el('div', 'rss-title', item.title || ''));
-        if ((social || e.showDescription !== false) && item.description) {
-          const d = el('div', social ? 'rss-desc rss-caption' : 'rss-desc', item.description);
-          d.style.webkitLineClamp = String(Number(e.descLines) || (layout === 'single' ? 4 : 2));
+        if (e.showCategory && item.categories && item.categories.length) {
+          const cats = el('div', 'rss-cats');
+          item.categories.slice(0, 2).forEach((c) => cats.appendChild(el('span', 'rss-cat', c)));
+          t.appendChild(cats);
+        }
+        if (social && e.showSource !== false && item.feedTitle) t.appendChild(el('div', 'rss-source', item.source || item.feedTitle));
+        if (!social) t.appendChild(el('div', `rss-title${big ? ' rss-big' : ''}`, item.title || ''));
+        const body = full && e.fullText && item.content ? item.content : item.description;
+        if ((social || e.showDescription !== false) && body && lines !== 0) {
+          const d = el('div', social ? 'rss-desc rss-caption' : 'rss-desc', body);
+          d.style.webkitLineClamp = String(Number(e.descLines) || lines || 2);
           t.appendChild(d);
         }
-        if (e.showDate && item.date) t.appendChild(el('div', 'rss-date', fmtDate(ctx, new Date(item.date), { dateStyle: 'medium', timeStyle: 'short' })));
-        c.appendChild(t);
+        const m = meta(item);
+        if (m) t.appendChild(m);
+        return t;
+      };
+      const card = (item, index) => {
+        const c = el('div', 'rss-item');
+        if (layout === 'headlines') {
+          if (e.numbered !== false) c.appendChild(el('div', 'rss-num', String(index + 1)));
+          c.appendChild(textBlock(item, { lines: e.showDescription === true ? 1 : 0 }));
+          return c;
+        }
+        if (layout === 'list' && (e.imagePosition === 'right' || (e.imagePosition === 'alternate' && index % 2))) c.classList.add('rss-flip');
+        if (layout === 'split' && e.imagePosition === 'right') c.classList.add('rss-flip');
+        const im = image(item);
+        if (im) c.appendChild(im);
+        c.appendChild(textBlock(item, { lines: layout === 'single' ? 4 : layout === 'split' ? 8 : 2, big: ONE.includes(layout), full: layout === 'split' }));
+        if (ONE.includes(layout)) { const q = qr(item); if (q) c.appendChild(q); }
         return c;
+      };
+      const featured = (items) => {
+        const [lead, ...rest] = items;
+        const big = el('div', 'rss-item rss-lead');
+        const im = image(lead);
+        if (im) big.appendChild(im);
+        big.appendChild(textBlock(lead, { lines: 3, big: true }));
+        const q = qr(lead);
+        if (q) big.appendChild(q);
+        const side = el('div', 'rss-side');
+        rest.forEach((item) => {
+          const c = el('div', 'rss-item');
+          const ti = image(item, 'rss-thumb');
+          if (ti) c.appendChild(ti);
+          c.appendChild(textBlock(item, { lines: 0 }));
+          side.appendChild(c);
+        });
+        return rest.length ? [big, side] : [big];
       };
       let finish;
       const done = ctx.editor ? null : new Promise((resolve) => { finish = resolve; });
@@ -511,35 +619,67 @@
           return (data.items || []).slice(0, max > 0 ? max : undefined).map((i) => ({ ...i, feedTitle: data.title }));
         } catch { return []; }
       };
-      const showPage = (items, page) => {
-        wrap.replaceChildren(...items.slice(page * perPage, page * perPage + perPage).map(card));
-        if (!ctx.editor && page > 0) wrap.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 600, easing: 'ease-out' });
+      const FX = {
+        fade: [{ opacity: 0 }, { opacity: 1 }],
+        slide: [{ opacity: 0, transform: 'translateX(6%)' }, { opacity: 1, transform: 'none' }],
+        up: [{ opacity: 0, transform: 'translateY(8%)' }, { opacity: 1, transform: 'none' }],
+        zoom: [{ opacity: 0, transform: 'scale(1.06)' }, { opacity: 1, transform: 'none' }],
+      };
+      let bar = null;
+      if (e.showProgress && layout !== 'scroll') { bar = el('div', 'rss-progress'); b.appendChild(bar); }
+      const showPage = (items, page, animate) => {
+        const slice = items.slice(page * perPage, page * perPage + perPage);
+        wrap.replaceChildren(...(layout === 'featured' ? featured(slice) : slice.map((item, i) => card(item, page * perPage + i))));
+        const fx = FX[e.transition || 'fade'];
+        if (!ctx.editor && animate && fx) {
+          [...wrap.children].forEach((c, i) => c.animate(fx, { duration: 700, delay: Math.min(i, 8) * 90, easing: 'cubic-bezier(.2,.7,.2,1)', fill: 'backwards' }));
+        }
+        if (!ctx.editor && e.kenBurns) wrap.querySelectorAll('.rss-img img').forEach((im) => im.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.12)' }], { duration: seconds * 1000 + 800, easing: 'linear', fill: 'forwards' }));
+        if (bar) bar.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: seconds * 1000, easing: 'linear', fill: 'forwards' });
+      };
+      // The scroll layout: all items in one column, moving up at e.speed pixels a second.
+      let crawl = null;
+      ctx.onHide.push(() => { if (crawl) crawl.cancel(); });
+      const scroll = async (items) => {
+        const col = el('div', 'rss-col');
+        items.forEach((item, i) => col.appendChild(card(item, i)));
+        wrap.replaceChildren(col);
+        if (ctx.editor) return;
+        await new Promise(requestAnimationFrame);
+        const from = wrap.clientHeight;
+        const to = -col.scrollHeight;
+        crawl = col.animate([{ transform: `translateY(${from}px)` }, { transform: `translateY(${to}px)` }], { duration: Math.max(2000, ((from - to) / (Number(e.speed) || 60)) * 1000), easing: 'linear' });
+        await crawl.finished.catch(() => {});
       };
       if (ctx.editor) {
         load().then((items) => {
           if (!items.length) { wrap.replaceChildren(el('div', 'placeholder', 'No items in this feed yet')); return; }
-          showPage(items, 0);
+          if (layout === 'scroll') { scroll(items); b.appendChild(badge(`${items.length} items · scrolls up`)); return; }
+          showPage(items, 0, false);
           const pages = Math.ceil(items.length / perPage);
-          if (pages > 1) b.appendChild(badge(`${e.type === 'social' ? 'Social' : 'RSS'} · ${items.length} ${e.type === 'social' ? 'posts' : 'items'} · ${pages} pages`));
+          if (pages > 1) b.appendChild(badge(`${social ? 'Social' : 'RSS'} · ${items.length} ${social ? 'posts' : 'items'} · ${pages} pages`));
         });
         return { node: b, done: null };
       }
       if (ctx.signal) ctx.signal.addEventListener('abort', () => finish(), { once: true });
       ctx.onHide.push(() => { stopped = true; finish(); });
       ctx.onShow.push(async () => {
+        let first = true;
         while (!stopped) {
           const items = await load(); // re-read every round so new items show up
           if (!items.length) { wrap.replaceChildren(); await sleep(5000, ctx.signal); continue; }
+          if (layout === 'scroll') { await scroll(items); finish(); continue; }
           const pages = Math.ceil(items.length / perPage);
           for (let page = 0; page < pages && !stopped; page++) {
-            showPage(items, page);
-            await sleep(Math.max(2, Number(e.interval) || 8) * 1000, ctx.signal);
+            showPage(items, page, !first || page > 0);
+            first = false;
+            await sleep(seconds * 1000, ctx.signal);
           }
           finish();
         }
       });
       // The first page is drawn right away so the scene does not start empty.
-      load().then((items) => { if (!wrap.children.length && items.length) showPage(items, 0); });
+      if (layout !== 'scroll') load().then((items) => { if (!wrap.children.length && items.length) showPage(items, 0, false); });
       return { node: b, done };
     },
 
@@ -967,11 +1107,17 @@
         if (e.source === 'feed' && e.feedId) {
           try {
             const data = await feedItems(e.feedId);
-            const list = (data.items || []).slice(0, Number(e.maxItems) || undefined).map((i) => i.title).filter(Boolean);
+            // Optionally with the time or age of each headline, its source and the first sentence of its text.
+            const list = (data.items || []).slice(0, Number(e.maxItems) || undefined).filter((i) => i.title).map((i) => {
+              const d = i.date ? new Date(i.date) : null;
+              const stamp = d && !Number.isNaN(d.getTime()) ? (e.tickerDate === 'time' ? fmtDate(ctx, d, { timeStyle: 'short' }) : e.tickerDate === 'relative' ? ago(ctx, d) : '') : '';
+              const lead = e.tickerText && i.description ? (i.description.split(/(?<=[.!?])\s/)[0] || '').slice(0, 220) : '';
+              return { stamp, source: e.tickerSource ? i.source || data.title || '' : '', text: lead ? `${i.title}: ${lead}` : i.title };
+            });
             if (list.length) return list;
           } catch { /* fall back to static text */ }
         }
-        return String(e.text || '').split('\n').map((s) => s.trim()).filter(Boolean);
+        return String(e.text || '').split('\n').map((s) => s.trim()).filter(Boolean).map((text) => ({ text }));
       };
       const loop = async () => {
         while (!stopped && b.isConnected !== false) {
@@ -980,7 +1126,9 @@
           const run = el('div', 'tk-run');
           list.forEach((line, i) => {
             if (i) run.appendChild(el('span', 'tk-sep', e.separator || '•'));
-            run.appendChild(el('span', '', line));
+            if (line.stamp) run.appendChild(el('span', 'tk-time', line.stamp));
+            if (line.source) run.appendChild(el('span', 'tk-src', line.source));
+            run.appendChild(el('span', '', line.text));
           });
           track.appendChild(run);
           await new Promise(requestAnimationFrame);

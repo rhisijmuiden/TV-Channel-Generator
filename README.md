@@ -139,7 +139,7 @@ The schedule has one pipeline. Every playout that an output is routed to directl
 | **Scene** | One screen in the playout. Holds freely placed elements (zones) and has a duration, or moves on when its video ends. Scenes play in the order you drag them in. |
 | **Element** | Text, image, video, ticker, clock, weather, web page or box, placed in pixels on the scene. |
 | **Overlay** | Elements that stay on top of every scene (ticker, clock, logo). A scene can hide them. |
-| **RSS scene** | A scene linked to a feed becomes a template: it plays once per feed item, filling `{{title}}`, `{{description}}`, `{{date}}`, `{{feed}}` and the feed item image. |
+| **RSS scene** | A scene linked to a feed becomes a template: it plays once per feed item, filling `{{title}}`, `{{description}}`, `{{content}}` (full text), `{{date}}`, `{{day}}`, `{{time}}`, `{{ago}}` ("2 hours ago"), `{{author}}`, `{{category}}`, `{{feed}}`, `{{source}}`, `{{link}}` and the feed item image. |
 | **Ad block** | Plays all scenes of another playout (e.g. "Ads") after every X scenes, or at set times on chosen days. |
 | **Schedule** | A weekly calendar. Drag in a day to put a playout (block of scenes) on air at that time. Weekly blocks repeat every week for a linear programme; one-off blocks on a date with a higher priority override them. Outside the blocks the default playout runs. |
 | **Background music** | An uploaded audio file or an external Shoutcast/Icecast stream, with volume control. The music ducks automatically under videos that have sound. |
@@ -180,16 +180,37 @@ The top bar switches between *Scenes*, *Overlays* and *Playout settings*, and ho
 </p>
 <p>
   <img src="docs/screenshots/editor-video-carousel.png" alt="Video carousel with two videos in a random order" width="49%">
-  <img src="docs/screenshots/editor-rss.png" alt="RSS feed element as a list, with its layout options" width="49%">
+  <img src="docs/screenshots/editor-rss.png" alt="RSS feed element in the Featured layout, with its options" width="49%">
 </p>
 
-**RSS feed** shows a whole feed on a scene with photos, titles, text and dates. Pick a layout: a *list*, a *grid* of cards or *one item at a time*, then how many items go on a page and how long each page stays. With *Move on: when the media has played* the scene moves on after all pages (and after one full round of a carousel, or when a video has ended).
+**RSS feed** shows a whole feed on a scene with photos, titles, text and dates. Pick a layout:
+
+| Layout | What it looks like |
+| --- | --- |
+| List | Photo beside the text; the photo on the left, the right or alternating. |
+| Grid | Cards in columns. |
+| One item at a time | The photo fills the element, the text sits on top. |
+| Split | One item at a time: the photo on one half and the story on the other, optionally the full text. |
+| Featured | A big lead story with the next headlines and small photos beside it. |
+| Headlines | A numbered list of headlines without photos, for a news board. |
+| Scroll | All items in one column that slowly moves up. |
+
+Then choose how many items go on a page, how long each page stays and the transition between pages (fade, slide in, rise up, zoom or cut). Under *What to show* switch on photos, text, the date (as date and time, date, time, or "2 hours ago"), the feed name, the author, the category as a coloured label, a **QR code** to the full story, a progress bar and a slow zoom on photos. Set the number of title and text lines, sizes, an accent colour, the card background, how photos fit and the alignment. With *Move on: when the media has played* the scene moves on after all pages (or one full scroll).
 
 <p>
-  <img src="docs/screenshots/player-rss-list.png" alt="RSS list on air" width="32%">
-  <img src="docs/screenshots/player-rss-grid.png" alt="RSS grid on air" width="32%">
-  <img src="docs/screenshots/player-rss-single.png" alt="One RSS item at a time on air" width="32%">
+  <img src="docs/screenshots/player-rss-featured.png" alt="Featured layout: a lead story with a QR code and three headlines beside it" width="49%">
+  <img src="docs/screenshots/player-rss-split.png" alt="Split layout: photo and story side by side with author, category and QR code" width="49%">
 </p>
+<p>
+  <img src="docs/screenshots/player-rss-headlines.png" alt="Headlines layout: numbered headlines with categories and how long ago" width="49%">
+  <img src="docs/screenshots/player-rss-list.png" alt="List with alternating photos, categories and authors" width="49%">
+</p>
+<p>
+  <img src="docs/screenshots/player-rss-grid.png" alt="RSS grid on air" width="49%">
+  <img src="docs/screenshots/player-rss-single.png" alt="One RSS item at a time on air" width="49%">
+</p>
+
+A **ticker** fed by a feed can put the time or "how long ago" before each headline, add the feed name and add the first sentence of the text.
 
 ### Live data: agenda, departures, social media, countdown, QR code and live streams
 
@@ -260,12 +281,19 @@ The texts on countdowns, agendas and departure boards ("days", "Today", "Platfor
 | Calendar: Outlook / Exchange | The e-mail address of a mailbox or a room. Uses the Entra app under *Users and roles → Configure SSO* (SSO itself may stay off); give that app the Microsoft Graph **application** permission `Calendars.Read` with admin consent. |
 | Instagram | An access token of an Instagram professional (business or creator) account: in your Meta app add *Instagram API with Instagram login*, add the account and click *Generate token*. Beeldkrant renews the token by itself while the feed is in use, and never shows it again in the panel. |
 | Facebook page | A Facebook account linked under *Outputs* and one of its pages. |
+| Combined | Several RSS and social feeds in one, newest first. Every item keeps the name of the feed it came from (`{{source}}`, *Feed name*), and a story that two feeds carry shows once. |
 
-Set per feed how many of the newest items go round (*Number of items*, 10 by default) and, for a calendar, how many days ahead it looks (14 by default). *Save and test* shows the items with their photos or times. Every type also works in tickers and as an RSS scene template. *Input streams* lists the Icecast/Shoutcast streams, lets you listen to them and shows which playouts use them as background music.
+Set per feed how many of the newest items go round (*Number of items*, 10 by default) and, for a calendar, how many days ahead it looks (14 by default). Under *Filter and order* a feed can keep only items with certain keywords, leave out items with others (both match the title, text, author and categories), drop items older than a number of hours, keep only items with a photo, put the newest first and skip items with the same title. The filters work for every element, ticker and scene that uses the feed; the feed list marks filtered feeds.
+
+Beeldkrant reads more from an RSS feed than before: the largest picture it offers (media tags, enclosures, iTunes images and lazy-loaded or `srcset` pictures in the text), the author, the categories and the full text, and it decodes every HTML character code (`&#8217;` and the like). *Save and test* shows the items with their photos or times. Every type also works in tickers and as an RSS scene template. *Input streams* lists the Icecast/Shoutcast streams, lets you listen to them and shows which playouts use them as background music.
 
 <p>
   <img src="docs/screenshots/rss-feed-edit.png" alt="Editing an RSS feed: type, number of items and a preview with photos" width="49%">
   <img src="docs/screenshots/feeds.png" alt="Feeds: RSS, an iCal calendar, an Outlook room and Instagram" width="49%">
+</p>
+<p>
+  <img src="docs/screenshots/feed-filters.png" alt="Filter and order: keywords, age, photo, order and duplicates, with the preview" width="49%">
+  <img src="docs/screenshots/feed-combined.png" alt="A combined feed of two RSS feeds" width="49%">
 </p>
 <p>
   <img src="docs/screenshots/feed-outlook.png" alt="An Outlook room calendar with its appointments after Save and test" width="49%">

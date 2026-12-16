@@ -2,6 +2,27 @@
 
 All notable changes to Beeldkrant. The admin panel shows this file under the Info button.
 
+## 0.13.0 (2026-12-16)
+
+### Added
+- Four new layouts for the RSS feed element: **Split** (photo and full story side by side), **Featured** (a lead story with headlines beside it), **Headlines** (a numbered news board without photos) and **Scroll** (all items moving up slowly).
+- RSS element options: transition between pages (fade, slide in, rise up, zoom, cut), photo on the left, right or alternating and its width, the date as "2 hours ago", date or time, feed name, author, category labels, a QR code to the full story with a caption, a progress bar, a slow zoom on photos, title lines, an accent colour, photo fit and centred text.
+- **Filter and order** for every feed: only items with keywords, leave out items with keywords, not older than a number of hours, only items with a photo, newest first and skip items with the same title. *Save and test* shows how many items the filters left out.
+- **Combined** feed type: several RSS and social feeds in one, newest first, each item with the name of its source.
+- New placeholders for RSS scenes: `{{content}}`, `{{day}}`, `{{time}}`, `{{ago}}`, `{{author}}`, `{{category}}`, `{{categories}}` and `{{source}}`.
+- Tickers fed by a feed can show the time or age of each headline, the feed name and the first sentence of the text.
+
+### Changed
+- RSS feeds give the largest picture they offer (media tags, enclosures, iTunes images, `srcset` and lazy-loaded pictures), made absolute, plus the author, categories and full text of each item.
+- Duplicate titles in a feed show once (switch off under *Filter and order*).
+
+### Fixed
+- Character codes such as `&#8217;` and `&eacute;` in feed titles and texts show as the character, and a feed that escapes twice no longer shows `&lt;` as `<`.
+
+### Security
+- Feed pictures and links are only used when they are http(s) addresses; QR codes in RSS elements only point to http(s) links.
+- RSS feeds are capped at 5 MB, 20 seconds and 500 items, and cleaning their HTML no longer slows down on texts full of unclosed tags.
+
 ## 0.12.0 (2026-12-16)
 
 ### Fixed
