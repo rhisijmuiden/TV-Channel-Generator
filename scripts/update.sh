@@ -26,7 +26,9 @@ case "${1:-}" in
     # The panel writes "restore-app <dir>" for a restore; anything else means update.
     REQUEST="$(cat "${2:-}" 2>/dev/null || true)"
     rm -f "${2:-}"
-    [[ "$REQUEST" == restore-app\ * ]] && RESTORE_DIR="${REQUEST#restore-app }"
+    # Only ever the fixed folder the app writes to: the request file is writable by the service user,
+    # so a path taken from it could make root copy and run any folder.
+    [[ "$REQUEST" == restore-app\ * ]] && RESTORE_DIR="${DATA_DIR:-/var/lib/beeldkrant}/restore-app"
     ;;
 esac
 
@@ -46,13 +48,22 @@ version() { node -p "require('$APP_DIR/package.json').version" 2>/dev/null || ec
 install_units() {
   [[ -d /etc/systemd/system && -d "$APP_DIR/deploy" ]] || return 0
   install -m 0644 "$APP_DIR/deploy/beeldkrant-update.path" "$APP_DIR/deploy/beeldkrant-update.service" /etc/systemd/system/
+  # The panel address and one-time password on the console login screen and at login (beeldkrant-info).
+  if [[ -f "$APP_DIR/deploy/beeldkrant-welcome.service" ]]; then
+    install -m 0644 "$APP_DIR/deploy/beeldkrant-welcome.service" /etc/systemd/system/
+    install -d /etc/update-motd.d
+    install -m 0755 "$APP_DIR/deploy/motd.sh" /etc/update-motd.d/90-beeldkrant
+  fi
   systemctl daemon-reload
   systemctl enable --quiet --now beeldkrant-update.path || true
+  [[ -f /etc/systemd/system/beeldkrant-welcome.service ]] && { systemctl enable --quiet beeldkrant-welcome || true; }
 }
 
 # Installs dependencies, fixes ownership, refreshes this command and starts the service.
 finish() {
-  (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund --loglevel=error) || {
+  # --ignore-scripts: no package install script runs as root (none is needed; ssh2 works without its
+  # optional native add-on).
+  (cd "$APP_DIR" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error) || {
     systemctl start "$SERVICE" || true
     die "Installing dependencies failed; Beeldkrant was restarted with the files it has now."
   }
@@ -60,6 +71,7 @@ finish() {
   # Keep this command, beeldkrant-station and the panel's update service current.
   install -m 0755 "$APP_DIR/scripts/update.sh" /usr/bin/update
   [[ -f "$APP_DIR/scripts/station.sh" ]] && install -m 0755 "$APP_DIR/scripts/station.sh" /usr/bin/beeldkrant-station
+  [[ -f "$APP_DIR/scripts/info.sh" ]] && install -m 0755 "$APP_DIR/scripts/info.sh" /usr/bin/beeldkrant-info
   install_units
 
   info "Starting Beeldkrant"

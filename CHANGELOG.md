@@ -23,6 +23,42 @@ All notable changes to Beeldkrant. The admin panel shows this file under the Inf
 - Feed pictures and links are only used when they are http(s) addresses; QR codes in RSS elements only point to http(s) links.
 - RSS feeds are capped at 5 MB, 20 seconds and 500 items, and cleaning their HTML no longer slows down on texts full of unclosed tags.
 
+## 0.12.0 (2026-12-16)
+
+### Fixed
+- **Stable video playback.** Videos recover by themselves from stalls, freezes and network or decode errors (play again, reload where they were, then give up so the scene moves on instead of hanging). A scene stays hidden until its videos can play (at most 4 s), so it no longer opens on black. Video carousels buffer the next video while the current one plays, so there is no black gap between videos. Background videos and finished players are released, so the renderer no longer runs out of video decoders after hours on air. A frozen live stream reconnects after 15 s.
+- Uploaded MP4 and MOV videos are made web-ready in the background: a file with its index at the end is rearranged for streaming (no quality loss), and HEVC/H.265, 10-bit, 4:2:2, ProRes or PCM audio that Chromium cannot play are converted to H.264 with AAC. The original is kept when that fails. `BK_VIDEO_PREP=off` turns this off.
+- Chromium no longer slows down timers and video of the renderer page, and gets a larger media cache. `BK_CHROMIUM_FLAGS` adds your own flags.
+
+### Security
+- Restoring a backup, downloading one, testing and changing the external backup location are now for admins only. Users with the *Backups* permission can still make, schedule, list and delete backups. A restore replaces the user accounts and the application itself, so it was a way to become admin.
+- A saved password of the external backup location or of an IP camera is no longer sent along when the server address is changed without typing it again.
+- The update service only takes a restored application from its own folder and installs packages without running their install scripts as root.
+- Uploads are judged by their file extension only; an HTML page sent as an image was stored and served as a page. Media files are served with `nosniff` and a sandbox policy.
+- Web page elements only accept `http://` and `https://` addresses; a `javascript:` address ran inside the admin panel. Saved items with such addresses are refused.
+- Every answer has `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` headers. The session cookie is `Secure` when the panel is reached over HTTPS.
+- Stream keys and camera passwords are masked in the output and camera logs.
+- Changing your password, or an admin setting a new one, signs out the other sessions of that account. The login brake also counts wrong passwords per address over all user names, and parallel attempts can no longer slip past it.
+- `data.json` and the backups folder are only readable by the service user (existing installs too).
+- Updated packages: Express 5, multer 2.5, basic-ftp 6.2.6 (fix advisories for multer, body-parser and basic-ftp), hls.js 1.7.5 and node-ical 0.27.7.
+
+### Changed
+- Faster under load: changes to the database are written together in one go instead of one write per change, password checks no longer block the server, the program check behind the stream status is cached and feeds that several players ask for at the same moment are fetched once. This keeps the stream relay steady while the panel is in use.
+- A YouTube or Facebook output that keeps failing makes at most one new live broadcast per 10 minutes instead of one a minute, which used up the platform's API quota.
+- The admin panel is sent compressed and pauses its status updates while its tab is in the background; the dashboard no longer fetches every playout every 3 seconds.
+- A hanging camera connection is killed after 4 s, so the camera can start again.
+
+## 0.11.0 (2026-11-21)
+
+### Added
+- **Proxmox CT template**: every release now has a Debian 13 container template with Beeldkrant installed, `beeldkrant-debian-13-amd64.tar.zst`. Add it in Proxmox under *CT Templates → Download from URL* with `https://github.com/rhisijmuiden/TV-Channel-Generator/releases/latest/download/beeldkrant-debian-13-amd64.tar.zst` and create containers from it. Each container makes its own one-time admin password on its first boot. Built and boot-tested by a GitHub Actions workflow when a release is published (`build/lxc/`).
+- The **console login screen** shows the admin panel address, the user `admin` and the one-time password, so a new container shows them in the Proxmox console without logging in. The message after logging in on the shell shows them too, and the new `beeldkrant-info` command prints them at any time.
+- **First-run setup** in the admin panel: after choosing a password, the admin of a new installation sets the panel name, server address and port, time zone, date language and release channel, with links to the next steps. It can be skipped.
+
+### Changed
+- The Debian 13 installer works on a physical machine, a VM and a system container (LXC, Incus), only shows its steps and ends with just the address, the user name and the one-time password. The full log is in `/var/log/beeldkrant-install.log`; `VERBOSE=1` shows everything. It refuses Docker-style containers without systemd with a clear message.
+- Inside a container the installer installs the Intel and AMD VAAPI drivers when a GPU is passed through but `lspci` cannot tell which (`GPU=all`).
+
 ## 0.10.0 (2026-10-20)
 
 ### Added

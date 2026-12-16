@@ -69,6 +69,8 @@ const events = new EventEmitter();
 let db = load();
 
 function load() {
+  // Installs from before 0.12 wrote it readable for everyone.
+  try { fs.chmodSync(DB_FILE, 0o600); } catch { /* not there yet */ }
   try {
     return merge(JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
   } catch (err) {
@@ -103,12 +105,31 @@ function merge(raw) {
   };
 }
 
-function save() {
+// Writes are coalesced: a burst of changes (a loop over items, a save in the editor) becomes one write
+// of data.json a moment later instead of one synchronous write per change, which kept the event loop
+// (and with it the stream relay) busy. flush() writes immediately; it runs on exit too.
+const SAVE_DELAY = 100;
+let saveTimer = null;
+
+function flush() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+  // Only the service user may read it: it holds password hashes, tokens and keys.
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(db));
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, DB_FILE);
   events.emit('change');
 }
+
+function save() {
+  if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; try { flush(); } catch (err) { console.error('Could not write the data file:', err.message); } }, SAVE_DELAY);
+}
+
+// Whatever is still pending reaches the disk before the process ends.
+process.on('exit', () => { if (saveTimer) { try { flush(); } catch (err) { console.error('Could not write the data file:', err.message); } } });
 
 function id() {
   return crypto.randomBytes(6).toString('hex');
@@ -164,7 +185,7 @@ function snapshot() {
 function replaceAll(raw) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.users)) throw new Error('This is not a Beeldkrant database');
   db = merge(raw);
-  save();
+  flush();
 }
 
 module.exports = {
@@ -182,4 +203,5 @@ module.exports = {
   setSection,
   snapshot,
   replaceAll,
+  flush,
 };

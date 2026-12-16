@@ -160,7 +160,12 @@
     outer.addEventListener('abort', () => ctrl.abort(), { once: true });
     const rendered = renderSlide(slide, { ...baseCtx(), ...ctxExtra, signal: ctrl.signal });
     const layer = rendered.node;
+    // Let the scene's videos buffer out of sight first (the previous scene stays up meanwhile), so
+    // it does not start with black or stuttering video. Waits at most a few seconds.
+    layer.style.visibility = 'hidden';
     slidesLayer.appendChild(layer);
+    await rendered.ready(4000, ctrl.signal);
+    layer.style.visibility = '';
     overlayLayer.style.visibility = slide.hideOverlays ? 'hidden' : 'visible';
 
     const type = slide.transition || p.transition || 'fade';

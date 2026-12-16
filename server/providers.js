@@ -21,7 +21,8 @@ function keys() {
 }
 
 async function request(url, opts = {}) {
-  const res = await fetch(url, opts);
+  // A hung connection would otherwise leave an output on "connecting" for minutes.
+  const res = await fetch(url, { ...opts, signal: opts.signal || AbortSignal.timeout(15000) });
   const text = await res.text();
   let data;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
