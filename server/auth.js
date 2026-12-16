@@ -11,6 +11,12 @@ const station = require('./station');
 const sessions = new Map(); // token -> { userId, expiresAt }
 const pending = new Map(); // login ticket -> { userId, stage: 'verify'|'setup', secret, expiresAt }
 const SESSION_MS = 12 * 60 * 60 * 1000;
+// Expired sessions and login tickets are otherwise only dropped when someone uses them again.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of sessions) if (v.expiresAt < now) sessions.delete(k);
+  for (const [k, v] of pending) if (v.expiresAt < now) pending.delete(k);
+}, 10 * 60 * 1000).unref();
 const TICKET_MS = 5 * 60 * 1000;
 const INITIAL_PASSWORD_FILE = path.join(store.DATA_DIR, 'initial-admin-password');
 const COOKIE_PATH = station.BASE_PATH || '/';
@@ -25,7 +31,7 @@ const PERMISSIONS = {
   schedule: 'Schedule',
   outputs: 'Outputs, routing and starting or stopping the stream',
   settings: 'Application settings',
-  backups: 'Backups and restore',
+  backups: 'Backups (making, scheduling and deleting; restoring is for admins)',
 };
 const allPermissions = () => Object.fromEntries(Object.keys(PERMISSIONS).map((p) => [p, true]));
 
@@ -39,6 +45,17 @@ function check(password, stored) {
   const [salt, key] = stored.split(':');
   const test = crypto.scryptSync(String(password), salt, 32);
   return crypto.timingSafeEqual(test, Buffer.from(key, 'hex'));
+}
+
+// Async variants for request handlers: scrypt takes tens of milliseconds, which would otherwise block
+// the event loop (and with it the stream relay) on every login attempt.
+const scryptAsync = (password, salt) => new Promise((resolve, reject) => crypto.scrypt(String(password), salt, 32, (err, key) => (err ? reject(err) : resolve(key))));
+async function checkAsync(password, stored) {
+  if (!stored) return false;
+  const [salt, key] = stored.split(':');
+  const test = await scryptAsync(password, salt);
+  const want = Buffer.from(key || '', 'hex');
+  return want.length === test.length && crypto.timingSafeEqual(test, want);
 }
 
 function randomPassword() {
@@ -117,6 +134,12 @@ function verify(username, password) {
   const user = findByName(username);
   if (!user || !user.passwordHash) { hash(password); return null; } // keep timing similar
   return check(password, user.passwordHash) ? user : null;
+}
+
+async function verifyAsync(username, password) {
+  const user = findByName(username);
+  if (!user || !user.passwordHash) { await scryptAsync(password, 'timing'); return null; } // keep timing similar
+  return (await checkAsync(password, user.passwordHash)) ? user : null;
 }
 
 // ---------- password policy ----------
@@ -261,11 +284,16 @@ function parseCookies(req) {
   }));
 }
 
+// Secure when the panel is reached over HTTPS (directly or through a proxy that says so).
+function secureFlag(req) {
+  return req && (req.secure || String(station.forwarded(req, 'x-forwarded-proto') || '').split(',')[0].trim() === 'https') ? '; Secure' : '';
+}
+
 function login(res, user) {
   const token = crypto.randomBytes(24).toString('hex');
   sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_MS });
   // Lax so the session cookie also comes along on the redirect back from Microsoft sign-in.
-  res.setHeader('Set-Cookie', `bk_session=${token}; HttpOnly; SameSite=Lax; Path=${COOKIE_PATH}; Max-Age=${SESSION_MS / 1000}`);
+  res.setHeader('Set-Cookie', `bk_session=${token}; HttpOnly; SameSite=Lax; Path=${COOKIE_PATH}; Max-Age=${SESSION_MS / 1000}${secureFlag(res.req)}`);
 }
 
 function logout(req, res) {
@@ -331,7 +359,7 @@ function requirePerm(perm) {
 }
 
 module.exports = {
-  ROLES, PERMISSIONS, allPermissions, bootstrap, resetAdmin, serviceToken, verify, setPassword, check, hash, publicUser, adminUser, currentUser, login, logout, endSessions,
+  ROLES, PERMISSIONS, allPermissions, bootstrap, resetAdmin, serviceToken, verify, verifyAsync, setPassword, check, checkAsync, hash, publicUser, adminUser, currentUser, login, logout, endSessions,
   isAuthenticated, requireAuth, requireRole, requirePerm, can, permissionsOf, policy, policyError, passwordExpired, findByName,
   startLogin, finishLogin, secondStep, newMfaSecret, otpauthUrl, checkTotp, enableMfa, totp,
 };

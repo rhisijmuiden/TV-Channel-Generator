@@ -34,6 +34,7 @@ const parser = new Parser({
 });
 
 const cache = new Map(); // feedId -> { fetchedAt, items, error }
+const inflight = new Map(); // feedId -> fetch in progress
 
 function stripHtml(html) {
   return String(html || '')
@@ -234,7 +235,10 @@ async function getItems(feed, { force = false } = {}) {
   }
   const maxAge = Math.max(1, Number(feed.refreshMinutes) || 10) * 60 * 1000;
   if (!force && entry && Date.now() - entry.fetchedAt < maxAge) return entry;
-  return fetchFeed(feed);
+  // Every player (one per routed playout) and the admin preview ask at the same moment when the cache
+  // runs out: they share one request instead of each fetching (and refreshing tokens) on its own.
+  if (!inflight.has(feed.id)) inflight.set(feed.id, fetchFeed(feed).finally(() => inflight.delete(feed.id)));
+  return inflight.get(feed.id);
 }
 
 // Only the number of items set on the feed (default 10) goes to scenes, tickers and RSS elements.

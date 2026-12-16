@@ -4,6 +4,7 @@ const fs = require('fs');
 const { execFile } = require('child_process');
 const express = require('express');
 const multer = require('multer');
+const compression = require('compression');
 
 const store = require('./store');
 const auth = require('./auth');
@@ -20,6 +21,7 @@ const providers = require('./providers');
 const cameras = require('./cameras');
 const sso = require('./sso');
 const station = require('./station');
+const mediaPrep = require('./media-prep'); // video faststart/transcode after upload (player stability)
 const http = require('http');
 const QRCode = require('qrcode');
 const pkg = require('../package.json');
@@ -36,16 +38,26 @@ const IMAGE_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp'];
 const VIDEO_EXT = ['.mp4', '.m4v', '.webm', '.mov', '.mkv'];
 const AUDIO_EXT = ['.mp3', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.wav', '.flac'];
 function mediaKind(file) {
+  // Only the extension counts: the file is stored and served with it, and the browser's MIME type is
+  // whatever the uploader says (an .html file sent as image/png would otherwise be served as a page).
   const ext = path.extname(file.originalname || '').toLowerCase();
-  if (VIDEO_EXT.includes(ext) || /^video\/(mp4|webm|quicktime|x-matroska)$/.test(file.mimetype)) return 'video';
-  if (IMAGE_EXT.includes(ext) || /^image\/(jpeg|png|gif|webp|svg\+xml|bmp)$/.test(file.mimetype)) return 'image';
-  if (AUDIO_EXT.includes(ext) || /^audio\//.test(file.mimetype)) return 'audio';
+  if (VIDEO_EXT.includes(ext)) return 'video';
+  if (IMAGE_EXT.includes(ext)) return 'image';
+  if (AUDIO_EXT.includes(ext)) return 'audio';
   return null;
 }
 
 const app = express();
 app.disable('x-powered-by');
+// Basic hardening for every answer: no MIME sniffing, no framing by other sites (clickjacking), and no
+// admin paths in the Referer header towards outside sites (only the origin, which YouTube embeds need).
+app.use((req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
+// Express 5 leaves req.body undefined when a request has no (JSON) body; the routes expect an object.
+app.use((req, res, next) => { if (req.body === undefined) req.body = {}; next(); });
 
 // ---------- helpers ----------
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -103,12 +115,18 @@ function throttled(key) {
   const f = failures.get(key);
   return f && f.until > Date.now() ? Math.ceil((f.until - Date.now()) / 1000) : 0;
 }
-function failed(key) {
+function failed(key, free = 5) {
   const f = failures.get(key) || { count: 0, until: 0 };
   f.count += 1;
-  if (f.count >= 5) { f.until = Date.now() + Math.min(15 * 60, 30 * 2 ** (f.count - 5)) * 1000; }
+  f.last = Date.now();
+  if (f.count >= free) { f.until = Date.now() + Math.min(15 * 60, 30 * 2 ** (f.count - free)) * 1000; }
   failures.set(key, f);
 }
+// Forget addresses that have been quiet for an hour, so the map does not grow forever.
+setInterval(() => {
+  const old = Date.now() - 60 * 60 * 1000;
+  for (const [k, f] of failures) if (f.until < Date.now() && f.last < old) failures.delete(k);
+}, 60 * 1000).unref();
 
 // What the login page offers.
 app.get('/api/auth/options', (req, res) => {
@@ -116,19 +134,26 @@ app.get('/api/auth/options', (req, res) => {
   res.json({ sso: sso.ready(c) ? { label: c.buttonLabel || 'Sign in with Microsoft' } : null, panelName: store.getSection('settings').panelName });
 });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', wrap(async (req, res) => {
   const { username, password } = req.body || {};
-  const key = `${station.clientAddress(req)}|${String(username || '').toLowerCase()}`;
-  const wait = throttled(key);
+  const ip = station.clientAddress(req);
+  const key = `${ip}|${String(username || '').toLowerCase()}`;
+  // Per address and user name, and per address over all user names (trying many names).
+  const wait = Math.max(throttled(key), throttled(`${ip}|*`));
   if (wait) return res.status(429).json({ error: `Too many attempts. Try again in ${wait} s.` });
   const known = auth.findByName(username || '');
   if (known && known.authMethod === 'sso') return res.status(400).json({ error: 'This account signs in with Microsoft. Use the Microsoft button.' });
-  const user = auth.verify(username || '', password || '');
-  if (!user) { failed(key); return res.status(401).json({ error: 'Wrong username or password' }); }
+  // Counted before the (async) password check, so parallel guesses cannot all slip past the brake;
+  // a right password takes the attempt back.
+  failed(key); failed(`${ip}|*`, 20);
+  const user = await auth.verifyAsync(username || '', password || '');
+  if (!user) return res.status(401).json({ error: 'Wrong username or password' });
   failures.delete(key);
+  const all = failures.get(`${ip}|*`);
+  if (all) { all.count = Math.max(0, all.count - 1); if (all.count < 20) all.until = 0; }
   if (user.disabled) return res.status(403).json({ error: 'This account is disabled' });
   res.json(auth.startLogin(res, user));
-});
+}));
 // Second step: the code from the authenticator app (or a recovery code).
 app.post('/api/login/mfa', (req, res) => {
   const { ticket, code } = req.body || {};
@@ -173,18 +198,21 @@ app.put('/api/me/theme', (req, res) => {
   res.json({ theme });
 });
 // Works while the one-time or expired password is still active, so it sits before requireAuth.
-app.post('/api/password', (req, res) => {
+app.post('/api/password', wrap(async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'Not logged in' });
   if (user.authMethod === 'sso') return res.status(400).json({ error: 'Your password is managed by Microsoft' });
   const { current, password } = req.body || {};
-  if (!auth.check(current || '', user.passwordHash)) return res.status(400).json({ error: 'Current password is wrong' });
+  if (!(await auth.checkAsync(current || '', user.passwordHash))) return res.status(400).json({ error: 'Current password is wrong' });
   const bad = auth.policyError(password);
   if (bad) return res.status(400).json({ error: bad });
   if (password === current) return res.status(400).json({ error: 'Choose a new password' });
   auth.setPassword(user.id, password);
+  // Other sessions of this account (perhaps someone who knew the old password) end; this one continues.
+  auth.endSessions(user.id);
+  auth.login(res, user);
   res.json({ ok: true });
-});
+}));
 
 // ---------- player (renderer) ----------
 function resolveElement(e) {
@@ -311,7 +339,12 @@ app.get('/api/player/camera/:id/snapshot', playerAccess, wrap(async (req, res) =
   } catch (err) { res.status(504).json({ error: err.message }); }
 }));
 
-app.use('/media', playerAccess, express.static(store.MEDIA_DIR, { maxAge: '1h', fallthrough: false }));
+// Media are served inert: no sniffing, and a file opened on its own (an SVG with a script) runs nothing.
+const mediaHeaders = (req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox" });
+  next();
+};
+app.use('/media', playerAccess, mediaHeaders, express.static(store.MEDIA_DIR, { maxAge: '1h', fallthrough: false }));
 // hls.js plays HLS live streams (.m3u8) in live stream elements.
 app.get('/player/vendor/hls.min.js', (req, res) => res.sendFile(require.resolve('hls.js/dist/hls.min.js'), { maxAge: '1d' }));
 app.use('/player', express.static(path.join(PUBLIC, 'player')));
@@ -421,6 +454,8 @@ app.post('/api/media', upload.array('files', 50), wrap(async (req, res) => {
     }));
   }
   res.json(created);
+  // In the background: make uploaded MP4/MOV videos play smoothly in Chromium (see server/media-prep.js).
+  for (const m of created) if (m.type === 'video') mediaPrep.enqueue(m.id);
 }));
 
 app.patch('/api/media/:id', (req, res) => {
@@ -445,7 +480,7 @@ app.patch('/api/media/:id', (req, res) => {
 app.delete('/api/media/:id', (req, res) => {
   const m = store.remove('media', req.params.id);
   if (!m) return res.status(404).json({ error: 'Not found' });
-  for (const f of [m.filename, m.thumb]) if (f) fs.rm(path.join(store.MEDIA_DIR, f), { force: true }, () => {});
+  for (const f of [m.filename, m.thumb, m.replacedFile]) if (f && path.basename(f) === f) fs.rm(path.join(store.MEDIA_DIR, f), { force: true }, () => {});
   res.json({ ok: true });
 });
 
@@ -519,7 +554,23 @@ for (const col of ['playouts', 'schedule']) {
 
 function clean(body) {
   const { id, createdAt, updatedAt, ...rest } = body || {};
+  unsafeUrl(rest);
   return rest;
+}
+
+// Addresses in saved items (web page and stream elements, links) must not be script: a javascript: or
+// data: address in a web page element would run in the admin panel, which renders scenes.
+function unsafeUrl(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 12) return;
+  for (const [k, v] of Object.entries(value)) {
+    // Browsers ignore tabs and line breaks inside a scheme (java\tscript:), so those are removed first.
+    if (typeof v === 'string' && /^(url|src|href|link)$/i.test(k) && /^\s*(javascript|vbscript|data):/i.test(v.replace(/[\t\n\r]/g, ''))) {
+      const err = new Error('Addresses must start with http:// or https://');
+      err.status = 400;
+      throw err;
+    }
+    if (typeof v === 'object') unsafeUrl(v, depth + 1);
+  }
 }
 
 // Settings and output
@@ -674,13 +725,19 @@ function publicCamera(c) {
   const { password, ...rest } = c;
   return { ...rest, hasPassword: !!password, address: cameras.redact(cameras.address({ ...c, password: password ? 'x' : '' })), status: cameras.status(c.id) };
 }
+// host:port of a camera address, to tell whether a saved password still goes to the same camera.
+function cameraHost(url) {
+  try { const u = new URL(String(url || '').trim()); return `${u.protocol}//${u.host}`.toLowerCase(); } catch { return null; }
+}
 function cleanCamera(b, existing = {}) {
+  const sameCamera = existing.url !== undefined && cameraHost(b.url) === cameraHost(existing.url);
   const c = {
     name: String(b.name || '').trim().slice(0, 80) || 'Camera',
     protocol: String(b.protocol || 'rtsp').toLowerCase(),
     url: String(b.url || '').trim().slice(0, 1000),
     username: String(b.username || '').trim().slice(0, 200),
-    password: b.password ? String(b.password).slice(0, 200) : b.clearPassword ? '' : existing.password || '',
+    // A saved password is only kept for the same camera: it is not sent along to another address.
+    password: b.password ? String(b.password).slice(0, 200) : b.clearPassword || !sameCamera ? '' : existing.password || '',
     transport: b.transport === 'udp' ? 'udp' : 'tcp',
     ignoreSsl: !!b.ignoreSsl,
     sdp: String(b.sdp || '').slice(0, 20000),
@@ -776,7 +833,7 @@ app.put('/api/users/:id', (req, res) => {
       if (bad) throw new Error(bad);
     }
     const updated = store.update('users', existing.id, u);
-    if ((req.body || {}).password) auth.setPassword(existing.id, req.body.password, { mustChange: true });
+    if ((req.body || {}).password) { auth.setPassword(existing.id, req.body.password, { mustChange: true }); auth.endSessions(existing.id); }
     if (u.authMethod && u.authMethod !== existing.authMethod) auth.endSessions(existing.id);
     if (u.disabled) auth.endSessions(existing.id);
     res.json(auth.adminUser(store.get('users', updated.id)));
@@ -820,12 +877,12 @@ app.post('/api/me/mfa/enable', (req, res) => {
   if (!/^[A-Z2-7]{32}$/.test(String(secret || '')) || !auth.checkTotp(secret, code)) return res.status(400).json({ error: 'That code is not right. Check the time on your phone and try the newest code.' });
   res.json({ recoveryCodes: auth.enableMfa(req.user.id, secret) });
 });
-app.delete('/api/me/mfa', (req, res) => {
+app.delete('/api/me/mfa', wrap(async (req, res) => {
   if (req.user.mfaRequired) return res.status(400).json({ error: 'An admin has made two-step verification required for your account' });
-  if (!auth.check((req.body || {}).password || '', req.user.passwordHash)) return res.status(400).json({ error: 'Enter your current password to turn it off' });
+  if (!(await auth.checkAsync((req.body || {}).password || '', req.user.passwordHash))) return res.status(400).json({ error: 'Enter your current password to turn it off' });
   store.update('users', req.user.id, { totpSecret: null, recoveryCodes: [] });
   res.json({ ok: true });
-});
+}));
 
 app.get('/api/security', adminOnlyRead, (req, res) => res.json({ passwordPolicy: auth.policy(), ssoEnabled: sso.ready() }));
 app.put('/api/security', (req, res) => {
@@ -961,8 +1018,11 @@ function backupRemote(input) {
   const r = { ...stored, ...(input || {}) };
   delete r.hasPassword; delete r.hasPrivateKey;
   if (!['none', 'ftp', 'ftps', 'sftp'].includes(r.type)) throw new Error('Unknown backup location type');
-  if (input && input.password === undefined) r.password = stored.password;
-  if (input && input.privateKey === undefined) r.privateKey = stored.privateKey;
+  // Saved secrets only stay with the server they were made for: pointing the location elsewhere
+  // without typing them again would hand them to that other server.
+  const moved = ['type', 'host', 'port', 'username'].some((k) => input && input[k] !== undefined && String(input[k] ?? '') !== String(stored[k] ?? ''));
+  if (input && input.password === undefined) r.password = moved ? '' : stored.password;
+  if (input && input.privateKey === undefined) r.privateKey = moved ? '' : stored.privateKey;
   r.host = String(r.host || '').trim();
   r.port = r.port ? Number(r.port) : null;
   r.path = String(r.path || '/').trim() || '/';
@@ -970,9 +1030,18 @@ function backupRemote(input) {
   return r;
 }
 app.get('/api/backups/config', backupAccess, (req, res) => res.json(publicBackupConfig()));
+// Restoring replaces users and the application itself, and the external location decides what a restore
+// brings in, so those parts are for admins only; the backups permission covers running, listing,
+// scheduling and deleting backups.
+const backupAdmin = auth.requireRole('admin');
+const sameRemote = (a, b) => ['type', 'host', 'port', 'username', 'path', 'allowSelfSigned'].every((k) => String(a[k] ?? '') === String(b[k] ?? ''))
+  && a.password === b.password && a.privateKey === b.privateKey;
 app.put('/api/backups/config', backupAccess, (req, res) => {
   const b = req.body || {};
   const cfg = store.getSection('backup');
+  if (req.user.role !== 'admin' && b.remote && !sameRemote(backupRemote(b.remote), cfg.remote)) {
+    return res.status(403).json({ error: 'Only an admin can change the external backup location' });
+  }
   const next = {
     parts: Object.fromEntries(backup.PARTS.map((p) => [p, !!(b.parts || cfg.parts)[p]])),
     layout: b.layout === 'separate' ? 'separate' : 'single',
@@ -987,7 +1056,7 @@ app.put('/api/backups/config', backupAccess, (req, res) => {
   store.setSection('backup', next);
   res.json(publicBackupConfig());
 });
-app.post('/api/backups/test', backupAccess, wrap(async (req, res) => {
+app.post('/api/backups/test', backupAdmin, wrap(async (req, res) => {
   const remote = backupRemote((req.body || {}).remote);
   const files = await backup.withRemote(remote, (r) => r.list());
   res.json({ ok: true, backups: files.filter((f) => backup.NAME_RE.test(f.name)).length });
@@ -995,7 +1064,7 @@ app.post('/api/backups/test', backupAccess, wrap(async (req, res) => {
 app.get('/api/backups/status', backupAccess, (req, res) => res.json(backup.status()));
 app.get('/api/backups', backupAccess, wrap(async (req, res) => res.json(await backup.listSets(req.query.location === 'remote' ? 'remote' : 'local'))));
 app.post('/api/backups/run', backupAccess, (req, res) => { backup.runBackup(); res.json(backup.status()); });
-app.post('/api/backups/restore', backupAccess, (req, res) => {
+app.post('/api/backups/restore', backupAdmin, (req, res) => {
   const { location, id, parts } = req.body || {};
   backup.runRestore({ location: location === 'remote' ? 'remote' : 'local', id: String(id || ''), parts: Array.isArray(parts) ? parts : [] });
   res.json(backup.status());
@@ -1004,18 +1073,23 @@ app.delete('/api/backups/:id', backupAccess, wrap(async (req, res) => {
   await backup.removeSet(req.query.location === 'remote' ? 'remote' : 'local', req.params.id);
   res.json({ ok: true });
 }));
-app.get('/api/backups/download/:name', backupAccess, (req, res) => {
+app.get('/api/backups/download/:name', backupAdmin, (req, res) => {
   if (!backup.NAME_RE.test(req.params.name)) return res.status(404).json({ error: 'Not found' });
   res.download(path.join(backup.BACKUP_DIR, req.params.name));
 });
 
 // ---------- admin UI ----------
-app.use('/admin', express.static(path.join(PUBLIC, 'admin')));
+// Compressed (app.js is about 240 KB); only for the static panel and player files, never for the event
+// stream or camera pictures, which must not be buffered.
+app.use('/admin', compression(), express.static(path.join(PUBLIC, 'admin')));
 app.get('/', (req, res) => res.redirect(`${BASE}/admin/`));
 
 app.use((err, req, res, next) => {
   console.error(err);
-  res.status(err.status || 400).json({ error: err.message || 'Something went wrong' });
+  // Express 5 throws on a status outside 100-999, so only pass on real HTTP error codes.
+  const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
+  if (res.headersSent) return next(err);
+  res.status(status).json({ error: err.message || 'Something went wrong' });
 });
 
 // ---------- base path ----------
@@ -1060,6 +1134,7 @@ app.get('/api/stats', (req, res) => res.json(stats.current()));
 openServer(PORT).catch((err) => { console.error(`Cannot listen on port ${PORT}:`, err.message); process.exit(1); }).then(() => {
   updater.start();
   backup.start();
+  mediaPrep.cleanupReplaced();
   stats.start(stream);
   if (store.getSection('output').enabled) {
     stream.start().catch((err) => console.error('Could not resume stream:', err.message));

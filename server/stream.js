@@ -24,6 +24,20 @@ const PULSE_SOCKET = path.join(RUNTIME_DIR, 'pulse.sock');
 const MAX_LOG = 400;
 const VAAPI_DEVICE = process.env.VAAPI_DEVICE || '/dev/dri/renderD128';
 
+// Video playback in an unattended kiosk: nothing may throttle, background or suspend the page or
+// its media players (Chromium may treat a window on a virtual display as hidden), and the media
+// cache gets room for a carousel's worth of video.
+const MEDIA_FLAGS = [
+  '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+  '--disable-background-media-suspend', '--media-cache-size=536870912',
+];
+
+// Extra Chromium flags for this machine, e.g. to try hardware video decoding:
+// BK_CHROMIUM_FLAGS="--enable-features=VaapiVideoDecoder --ignore-gpu-blocklist". Set by the operator only.
+function extraChromiumFlags() {
+  return String(process.env.BK_CHROMIUM_FLAGS || '').split(/\s+/).filter((f) => /^--[a-z0-9-]+(=\S*)?$/i.test(f));
+}
+
 function which(cmds) {
   for (const cmd of cmds) {
     if (!cmd) continue;
@@ -166,6 +180,7 @@ class Pipeline {
       '--disable-features=Translate,MediaRouter', '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage',
       '--hide-scrollbars', '--force-device-scale-factor=1', '--kiosk', `--window-position=0,0`, `--window-size=${w},${h}`,
       `--user-data-dir=${profile}`, '--password-store=basic', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+      ...MEDIA_FLAGS, ...extraChromiumFlags(),
       `--app=${page}`,
     ], { DISPLAY: this.display, ...audioEnv });
     await sleep(Number(process.env.BK_BROWSER_WARMUP_MS) || 4000);
@@ -336,8 +351,12 @@ class StreamManager extends EventEmitter {
     };
   }
 
-  tools() {
-    return {
+  // Which programs are installed. Looking them up spawns shells synchronously (about 20 ms) and status()
+  // runs every few seconds, so the answer is kept for a minute; start() always looks again.
+  tools(fresh = false) {
+    if (!fresh && this.toolsCache && Date.now() - this.toolsAt < 60000) return this.toolsCache;
+    this.toolsAt = Date.now();
+    this.toolsCache = {
       xvfb: which(['Xvfb']),
       chromium: which([process.env.CHROMIUM_PATH, 'chromium', 'chromium-browser', 'google-chrome']),
       ffmpeg: which([process.env.FFMPEG_PATH, 'ffmpeg']),
@@ -345,11 +364,12 @@ class StreamManager extends EventEmitter {
       vaapi: fs.existsSync(VAAPI_DEVICE),
       nvenc: fs.existsSync('/dev/nvidia0'),
     };
+    return this.toolsCache;
   }
 
   async start() {
     if (!store.list('outputs').some((o) => o.enabled)) throw new Error('Turn on at least one output first');
-    const tools = this.tools();
+    const tools = this.tools(true);
     for (const t of ['xvfb', 'chromium', 'ffmpeg']) if (!tools[t]) throw new Error(`${t} is not installed`);
     this.wanted = true;
     store.setSection('output', { enabled: true });

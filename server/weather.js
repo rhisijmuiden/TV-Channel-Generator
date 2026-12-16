@@ -12,6 +12,8 @@ async function getWeather(lat, lon) {
   if (!res.ok) throw new Error(`Weather service returned ${res.status}`);
   const data = await res.json();
   cache.set(key, { at: Date.now(), data });
+  // Keyed by the location in the request: keep it from growing without bound.
+  if (cache.size > 100) cache.delete(cache.keys().next().value);
   return data;
 }
 
