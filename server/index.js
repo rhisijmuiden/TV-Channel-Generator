@@ -46,6 +46,8 @@ function mediaKind(file) {
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
+// Express 5 leaves req.body undefined when a request has no (JSON) body; the routes expect an object.
+app.use((req, res, next) => { if (req.body === undefined) req.body = {}; next(); });
 
 // ---------- helpers ----------
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -1015,7 +1017,10 @@ app.get('/', (req, res) => res.redirect(`${BASE}/admin/`));
 
 app.use((err, req, res, next) => {
   console.error(err);
-  res.status(err.status || 400).json({ error: err.message || 'Something went wrong' });
+  // Express 5 throws on a status outside 100-999, so only pass on real HTTP error codes.
+  const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
+  if (res.headersSent) return next(err);
+  res.status(status).json({ error: err.message || 'Something went wrong' });
 });
 
 // ---------- base path ----------
