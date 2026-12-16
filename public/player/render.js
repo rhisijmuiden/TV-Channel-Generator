@@ -138,6 +138,128 @@
     return null;
   }
 
+  // ---------- video playback ----------
+  // Frees a video's decoder and connection: Chromium keeps both until the source is dropped, and a
+  // renderer that runs for days otherwise runs out of decoders.
+  function releaseVideo(v) {
+    try { v.pause(); } catch { /* gone */ }
+    v.removeAttribute('src');
+    try { v.load(); } catch { /* gone */ }
+  }
+
+  // play(), with the one failure worth handling: autoplay with sound refused, so play muted.
+  // An AbortError (the source changed or the scene ended meanwhile) is expected and ignored.
+  function playVideo(v) {
+    const p = v.play();
+    if (p && p.catch) {
+      p.catch((err) => {
+        if (err && err.name === 'NotAllowedError' && !v.muted) { v.muted = true; v.play().catch(() => {}); }
+      });
+    }
+  }
+
+  // Resolves once the video has data to start playing (HAVE_FUTURE_DATA), failed, or after timeoutMs.
+  function videoReady(v, timeoutMs, signal) {
+    return new Promise((resolve) => {
+      if (!v.getAttribute('src') || v.readyState >= 3 || v.error) { resolve(); return; }
+      const done = () => {
+        clearTimeout(t);
+        v.removeEventListener('canplay', done);
+        v.removeEventListener('error', done);
+        resolve();
+      };
+      const t = setTimeout(done, timeoutMs);
+      v.addEventListener('canplay', done);
+      v.addEventListener('error', done);
+      if (signal) signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  // Resolves once the video shows a frame (HAVE_CURRENT_DATA), failed, or after timeoutMs.
+  function videoFrame(v, timeoutMs) {
+    return new Promise((resolve) => {
+      if (v.readyState >= 2 || v.error) { resolve(); return; }
+      const done = () => { clearTimeout(t); v.removeEventListener('loadeddata', done); v.removeEventListener('error', done); resolve(); };
+      const t = setTimeout(done, timeoutMs);
+      v.addEventListener('loadeddata', done);
+      v.addEventListener('error', done);
+    });
+  }
+
+  // Keeps one on-air <video> playing (rules in media.js): calls play() again when it is paused or
+  // stuck, reloads the source after a stall or a network/decode error (with back-off, resuming
+  // where it was), and calls onGiveUp() when it cannot be saved, so a scene never hangs on it.
+  //   load(src)  set a source and buffer it without playing
+  //   play(src?) start playing (optionally another source first)
+  //   stop()     stop supervising (the caller releases the element)
+  function superviseVideo(v, { onGiveUp } = {}) {
+    const M = window.BeeldkrantMedia;
+    let src = v.getAttribute('src');
+    let wanted = false;
+    let wd = M.newWatchdog();
+    let timer = null;
+    let retry = null;
+    let lastGood = 0;
+
+    const clear = () => { clearInterval(timer); clearTimeout(retry); timer = null; retry = null; };
+    function giveUp() {
+      if (!wanted) return;
+      wanted = false;
+      clear();
+      console.warn(`video: giving up on ${src}`);
+      if (onGiveUp) onGiveUp();
+    }
+    function reload(code) {
+      const at = M.resumeAt(lastGood, v.duration, code);
+      if (at === null && !v.loop) { giveUp(); return; }
+      v.src = src; // assigning the source again always restarts loading
+      if (at) v.addEventListener('loadedmetadata', () => { try { v.currentTime = at; } catch { /* not seekable */ } }, { once: true });
+      playVideo(v);
+    }
+    function tick() {
+      const r = M.watchdogStep(wd, { time: v.currentTime, paused: v.paused, ended: v.ended, wanted: wanted && !retry });
+      wd = r.state;
+      if (r.action === 'play') playVideo(v);
+      else if (r.action === 'reload') { console.warn(`video: no progress, reloading ${src}`); reload(0); }
+      else if (r.action === 'giveup') giveUp();
+    }
+    v.addEventListener('timeupdate', () => { if (v.currentTime > 0) lastGood = v.currentTime; });
+    v.addEventListener('error', () => {
+      if (!wanted || !v.error || !v.getAttribute('src')) return;
+      const code = v.error.code;
+      const action = M.errorAction(code, wd.attempts);
+      if (action === 'none') return;
+      if (action === 'giveup') { giveUp(); return; }
+      wd = { ...wd, attempts: wd.attempts + 1, stuckMs: 0, nudged: false };
+      console.warn(`video: error ${code}, retry ${wd.attempts} for ${src}`);
+      clearTimeout(retry);
+      retry = setTimeout(() => { retry = null; if (wanted) reload(code); }, M.retryDelay(wd.attempts));
+    });
+
+    function load(next) {
+      clear();
+      wanted = false;
+      wd = M.newWatchdog();
+      lastGood = 0;
+      if (next !== src || !v.getAttribute('src')) { src = next; v.src = next; }
+    }
+    return {
+      load,
+      play(next) {
+        if (next !== undefined && next !== src) load(next);
+        // Failed while buffering (before it was wanted): load it again now.
+        if (src && (v.error || !v.getAttribute('src'))) v.src = src;
+        clear();
+        wd = M.newWatchdog();
+        lastGood = v.ended ? 0 : v.currentTime;
+        wanted = true;
+        timer = setInterval(tick, M.DEFAULTS.tickMs);
+        playVideo(v);
+      },
+      stop() { wanted = false; clear(); },
+    };
+  }
+
   function box(e) {
     const b = el('div', `el el-${e.type}`);
     Object.assign(b.style, {
@@ -192,20 +314,23 @@
         return { node: b, done: null };
       }
       const v = el('video', `fill fit-${e.fit || 'cover'}`);
-      v.src = e.src;
       v.playsInline = true;
       v.preload = 'auto';
       v.muted = ctx.editor || !e.audio;
       v.loop = !!e.loop;
+      v.disableRemotePlayback = true;
+      v.src = e.src;
       b.appendChild(v);
       if (ctx.editor) { v.currentTime = 1; return { node: b, done: null }; }
-      const done = new Promise((resolve) => {
-        v.addEventListener('ended', resolve);
-        v.addEventListener('error', () => setTimeout(resolve, 1000));
-        if (ctx.signal) ctx.signal.addEventListener('abort', resolve, { once: true });
-      });
-      ctx.onShow.push(() => v.play().catch(() => { v.muted = true; v.play().catch(() => {}); }));
-      ctx.onHide.push(() => { v.pause(); v.removeAttribute('src'); v.load(); });
+      let finish;
+      const done = new Promise((resolve) => { finish = resolve; });
+      v.addEventListener('ended', () => finish());
+      if (ctx.signal) ctx.signal.addEventListener('abort', () => finish(), { once: true });
+      // A video that cannot be played ends the wait for it, so a scene set to wait moves on.
+      const sup = superviseVideo(v, { onGiveUp: () => { releaseVideo(v); finish(); } });
+      ctx.media.push(v);
+      ctx.onShow.push(() => sup.play());
+      ctx.onHide.push(() => { sup.stop(); releaseVideo(v); finish(); });
       return { node: b, done };
     },
 
@@ -254,6 +379,8 @@
     },
 
     // Video carousel: several videos back to back, in a set or random order. Repeats until the scene ends.
+    // Two video elements take turns: while one plays, the other buffers the next video, so the
+    // switch is seamless instead of a black gap while the next file loads.
     playlist(e, ctx) {
       const b = box(e);
       b.style.background = '#000';
@@ -262,41 +389,79 @@
         if (ctx.editor) b.appendChild(el('div', 'placeholder', 'Add videos to the carousel'));
         return { node: b, done: null };
       }
-      const v = el('video', `fill fit-${e.fit || 'cover'}`);
-      v.playsInline = true;
-      v.preload = 'auto';
-      v.muted = ctx.editor || !e.audio;
-      b.appendChild(v);
+      const makeVideo = () => {
+        const v = el('video', `fill fit-${e.fit || 'cover'}`);
+        v.playsInline = true;
+        v.preload = 'auto';
+        v.muted = ctx.editor || !e.audio;
+        v.disableRemotePlayback = true;
+        Object.assign(v.style, { position: 'absolute', left: '0', top: '0' });
+        b.appendChild(v);
+        return v;
+      };
       if (ctx.editor) {
+        const v = makeVideo();
         v.src = items[0].src;
         v.currentTime = 1;
         b.appendChild(badge(`Video carousel · ${items.length} video${items.length === 1 ? '' : 's'}${e.order === 'random' ? ' · random' : ''}`));
         return { node: b, done: null };
       }
+      const random = e.order === 'random';
+      let queue = [];
+      let last = -1;
+      // The next video to play; endsRound marks the last one of a round.
+      const take = () => {
+        if (!queue.length) queue = playOrder(items, random, last);
+        last = queue.shift();
+        return { src: items[last].src, endsRound: !queue.length };
+      };
       let stopped = false;
       let finish;
       const done = new Promise((resolve) => { finish = resolve; });
       if (ctx.signal) ctx.signal.addEventListener('abort', () => finish(), { once: true });
-      const playOne = (src) => new Promise((resolve) => {
-        const end = () => { v.removeEventListener('ended', end); v.removeEventListener('error', fail); resolve(); };
-        const fail = () => { v.removeEventListener('ended', end); v.removeEventListener('error', fail); setTimeout(resolve, 1000); };
-        v.addEventListener('ended', end);
-        v.addEventListener('error', fail);
-        v.src = src;
-        v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+      const slots = (items.length > 1 ? [0, 1] : [0]).map(() => {
+        const slot = { v: makeVideo(), end: null };
+        const next = () => { if (slot.end) slot.end(); };
+        slot.sup = superviseVideo(slot.v, { onGiveUp: next }); // a broken video is skipped
+        slot.v.addEventListener('ended', next);
+        slot.v.style.visibility = 'hidden';
+        return slot;
       });
+      let item = take();
+      slots[0].sup.load(item.src);
+      slots[0].v.style.visibility = 'visible';
+      ctx.media.push(slots[0].v);
       ctx.onShow.push(async () => {
-        let last = -1;
+        let k = 0;
         while (!stopped) {
-          for (const i of playOrder(items, e.order === 'random', last)) {
+          const slot = slots[k];
+          const other = slots[(k + 1) % slots.length];
+          const ended = new Promise((resolve) => { slot.end = () => { slot.end = null; resolve(); }; });
+          slot.sup.play(item.src);
+          slot.v.style.zIndex = '1';
+          slot.v.style.visibility = 'visible';
+          const following = take();
+          if (other !== slot) {
+            other.v.style.zIndex = '0';
+            // Keep the previous video's last frame up until the new one shows a picture.
+            await videoFrame(slot.v, 2000);
             if (stopped) return;
-            await playOne(items[i].src);
-            last = i;
+            other.sup.stop();
+            other.v.style.visibility = 'hidden';
+            other.sup.load(following.src);
           }
-          finish();
+          await ended;
+          if (stopped) return;
+          if (item.endsRound) finish(); // one full round played: a scene set to move on when its media ends can go on
+          item = following;
+          k = (k + 1) % slots.length;
         }
       });
-      ctx.onHide.push(() => { stopped = true; finish(); v.pause(); v.removeAttribute('src'); v.load(); });
+      ctx.onHide.push(() => {
+        stopped = true;
+        finish();
+        for (const slot of slots) { slot.sup.stop(); if (slot.end) slot.end(); releaseVideo(slot.v); }
+      });
       return { node: b, done };
     },
 
@@ -671,17 +836,24 @@
       b.appendChild(v);
       let on = false;
       let hls = null;
-      let retry;
-      const reconnect = () => { clearTimeout(retry); if (on) retry = setTimeout(start, 5000); };
-      const play = () => v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+      let retry = null;
+      let mediaRecovered = false;
+      let watchdog = null;
+      const reconnect = () => { clearTimeout(retry); retry = on ? setTimeout(() => { retry = null; start(); }, 5000) : null; };
+      const play = () => playVideo(v);
       async function start() {
         if (!on) return;
         if (hls) { hls.destroy(); hls = null; }
+        mediaRecovered = false;
         if (src.kind === 'hls' && !v.canPlayType('application/vnd.apple.mpegurl')) {
           try { await loadScript(`${base}/player/vendor/hls.min.js`); } catch { reconnect(); return; }
           if (!on) return;
           hls = new window.Hls({ liveDurationInfinity: true, lowLatencyMode: false });
-          hls.on(window.Hls.Events.ERROR, (ev, err) => { if (err.fatal) reconnect(); });
+          hls.on(window.Hls.Events.ERROR, (ev, err) => {
+            if (!err.fatal) return;
+            // A fatal decoder error can usually be recovered in place, once, before a full reconnect.
+            if (err.type === window.Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) { mediaRecovered = true; hls.recoverMediaError(); } else reconnect();
+          });
           hls.on(window.Hls.Events.MANIFEST_PARSED, play);
           hls.loadSource(src.url);
           hls.attachMedia(v);
@@ -690,10 +862,22 @@
           play();
         }
       }
-      v.addEventListener('error', reconnect);
+      // A stream that stops moving without an error (a frozen picture) is reconnected too.
+      const watch = () => {
+        const M = window.BeeldkrantMedia;
+        let wd = M.newWatchdog();
+        clearInterval(watchdog);
+        watchdog = setInterval(() => {
+          const r = M.watchdogStep(wd, { time: v.currentTime, paused: v.paused, ended: false, wanted: on && !retry }, { reloadAfterMs: 15000, maxAttempts: Infinity });
+          wd = r.state;
+          if (r.action === 'play') play();
+          else if (r.action === 'reload') { wd = M.newWatchdog(); start(); }
+        }, M.DEFAULTS.tickMs);
+      };
+      v.addEventListener('error', () => { if (on && v.getAttribute('src')) reconnect(); });
       v.addEventListener('ended', reconnect);
-      const stop = () => { on = false; clearTimeout(retry); if (hls) { hls.destroy(); hls = null; } v.pause(); v.removeAttribute('src'); v.load(); };
-      ctx.onShow.push(() => { on = true; start(); });
+      const stop = () => { on = false; clearTimeout(retry); retry = null; clearInterval(watchdog); if (hls) { hls.destroy(); hls = null; } releaseVideo(v); };
+      ctx.onShow.push(() => { on = true; start(); watch(); });
       ctx.onHide.push(stop);
       if (ctx.signal) ctx.signal.addEventListener('abort', stop, { once: true });
       return { node: b };
@@ -703,8 +887,13 @@
       const b = box(e);
       if (!e.url) { if (ctx.editor) b.appendChild(el('div', 'placeholder', 'No URL set')); return { node: b }; }
       if (ctx.thumb) { b.appendChild(el('div', 'placeholder', 'Web page')); return { node: b }; }
+      // Only real web pages: a javascript: address would run inside the admin panel, which shows this
+      // renderer in its editor and previews.
+      let url = null;
+      try { url = new URL(e.url, location.href); } catch { /* invalid */ }
+      if (!url || !/^https?:$/.test(url.protocol)) { b.appendChild(el('div', 'placeholder', 'Only http(s) web pages can be shown')); return { node: b }; }
       const f = el('iframe', 'fill');
-      f.src = e.url;
+      f.src = url.href;
       f.setAttribute('scrolling', 'no');
       const z = (Number(e.zoom) || 100) / 100;
       if (z !== 1) Object.assign(f.style, { width: `${100 / z}%`, height: `${100 / z}%`, transform: `scale(${z})`, transformOrigin: '0 0' });
@@ -823,19 +1012,27 @@
     return out;
   }
 
-  // Builds one slide (or the overlay layer). Returns { node, videoDone, show(), hide() }.
+  // Builds one slide (or the overlay layer). Returns { node, videoDone, ready(), show(), hide() }.
+  // ready(timeoutMs, signal) resolves once every video on it has buffered enough to start (or the
+  // time is up), so the player can wait for that before showing it instead of showing black.
   function renderSlide(slide, ctx0) {
-    const ctx = { ...ctx0, onShow: [], onHide: [] };
+    const ctx = { ...ctx0, onShow: [], onHide: [], media: [] };
     const node = el('div', 'slide');
     node.style.background = slide.background || ctx.playoutBackground || '#000000';
     if (slide.backgroundMedia) {
       const isVideo = slide.backgroundMedia.type === 'video';
       const bg = el(isVideo ? 'video' : 'img', 'fill fit-cover slide-bg');
-      bg.src = slide.backgroundMedia.url;
       if (isVideo) {
-        Object.assign(bg, { muted: true, loop: true, playsInline: true });
-        if (!ctx.editor) ctx.onShow.push(() => bg.play().catch(() => {}));
-      }
+        Object.assign(bg, { muted: true, loop: true, playsInline: true, preload: ctx.editor ? 'metadata' : 'auto', disableRemotePlayback: true });
+        bg.src = slide.backgroundMedia.url;
+        if (!ctx.editor) {
+          // A background that cannot be played gives way to the background colour.
+          const sup = superviseVideo(bg, { onGiveUp: () => { releaseVideo(bg); bg.remove(); } });
+          ctx.media.push(bg);
+          ctx.onShow.push(() => sup.play());
+          ctx.onHide.push(() => { sup.stop(); releaseVideo(bg); });
+        }
+      } else bg.src = slide.backgroundMedia.url;
       node.appendChild(bg);
     }
     const videos = [];
@@ -847,6 +1044,7 @@
     return {
       node,
       videoDone: videos.length ? Promise.all(videos) : null,
+      ready(timeoutMs = 4000, signal) { return Promise.all(ctx.media.map((v) => videoReady(v, timeoutMs, signal))); },
       show() { ctx.onShow.forEach((f) => f()); },
       hide() { ctx.onHide.forEach((f) => f()); },
     };

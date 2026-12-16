@@ -23,7 +23,9 @@ const PATH_UNIT = '/etc/systemd/system/beeldkrant-update.path';
 const PARTS = ['app', 'database', 'media'];
 const NAME_RE = /^beeldkrant_(\d{4}-\d{2}-\d{2}_\d{6})_((?:app|database|media)(?:-(?:app|database|media))*)\.tar\.gz$/;
 
-fs.mkdirSync(BACKUP_DIR, { recursive: true });
+// Backups hold the whole database (password hashes, tokens): only the service user may read them.
+fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+try { fs.chmodSync(BACKUP_DIR, 0o700); } catch { /* not ours */ }
 
 // The running job and the outcome of the last one. Kept out of data.json: writing there would
 // reload every player.

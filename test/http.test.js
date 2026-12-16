@@ -48,9 +48,53 @@ describe('HTTP behaviour', () => {
     assert.equal(part[0], 100 % 251);
   });
 
+  test('an upload is judged by its extension, not by the MIME type the browser sends', async () => {
+    const form = new FormData();
+    form.append('files', new Blob(['<script>alert(1)</script>'], { type: 'image/png' }), 'page.html');
+    const up = await api('/api/media', { method: 'POST', body: form });
+    assert.equal(up.status, 400);
+  });
+
+  test('media and API answers carry the hardening headers', async () => {
+    const res = await api('/api/media');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'SAMEORIGIN');
+    const media = await api('/media/does-not-exist.mp4');
+    assert.match(media.headers.get('content-security-policy') || '', /sandbox/);
+  });
+
+  test('a scene element with a javascript: address is refused', async () => {
+    const body = { name: 'Evil', width: 1920, height: 1080, slides: [{ elements: [{ type: 'webpage', url: 'javascript:alert(1)' }] }] };
+    const res = await api('/api/playouts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(res.status, 400);
+    const ok = await api('/api/playouts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, slides: [{ elements: [{ type: 'webpage', url: 'https://example.com' }] }] }) });
+    assert.equal(ok.status, 200);
+  });
+
+  test('the admin panel script is served compressed', async () => {
+    const res = await fetch(`${s.url}/admin/app.js`, { headers: { 'Accept-Encoding': 'gzip' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-encoding'), 'gzip');
+  });
+
   test('unknown media answers 404', async () => {
     const res = await api('/media/does-not-exist.mp4');
     assert.equal(res.status, 404);
+  });
+});
+
+describe('login brake', () => {
+  let s;
+  before(async () => { s = await startServer(); });
+  after(() => s && s.stop());
+
+  test('parallel wrong passwords are braked too', async () => {
+    const tries = await Promise.all(Array.from({ length: 12 }, () => fetch(`${s.url}/api/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'wrong-password' }),
+    })));
+    const codes = tries.map((r) => r.status);
+    assert.ok(codes.filter((c) => c === 401).length <= 5, `at most 5 guesses get through, got ${codes}`);
+    assert.ok(codes.includes(429));
   });
 });
 

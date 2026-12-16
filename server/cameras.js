@@ -31,7 +31,7 @@ function address(cam) {
 }
 
 function redact(url) {
-  return String(url || '').replace(/\/\/[^@/]+@/, '//***@');
+  return String(url || '').replace(/\/\/[^@/\s]+@/g, '//***@');
 }
 
 function check(cam) {
@@ -179,7 +179,7 @@ class Live {
       }
       if (buf.length > 30e6) buf = Buffer.alloc(0);
     });
-    p.stderr.on('data', (d) => String(d).split(/\r?\n/).filter((l) => l.trim()).forEach((l) => { this.lastError = cleanError(l); this.addLog(l); }));
+    p.stderr.on('data', (d) => String(d).split(/\r?\n/).filter((l) => l.trim()).forEach((l) => { this.lastError = redact(cleanError(l)); this.addLog(l); }));
     p.on('error', (err) => this.addLog(`could not start ffmpeg: ${err.message}`));
     this.watchdog = setInterval(() => {
       if (Date.now() - Math.max(this.frameAt, this.started) > STALL_MS) { this.addLog('no pictures for 15 s, reconnecting'); this.lastError = 'No pictures from the camera for 15 s'; try { p.kill('SIGKILL'); } catch { /* gone */ } }
@@ -233,12 +233,19 @@ class Live {
     this.idleTimer = null;
     clearTimeout(this.retry);
     this.retry = null;
-    if (this.proc) { this.stopping = true; try { this.proc.kill('SIGTERM'); } catch { /* gone */ } } else this.state = 'idle';
+    if (this.proc) {
+      this.stopping = true;
+      const p = this.proc;
+      try { p.kill('SIGTERM'); } catch { /* gone */ }
+      // ffmpeg can hang on an RTSP teardown; then this camera would never start again.
+      setTimeout(() => { if (p.exitCode === null && p.signalCode === null) { try { p.kill('SIGKILL'); } catch { /* gone */ } } }, 4000).unref();
+    } else this.state = 'idle';
     this.frames = [];
   }
 
   addLog(line) {
-    this.log.push(`${new Date().toLocaleTimeString('en-GB')}  ${line}`);
+    // ffmpeg prints the address with the user name and password when it fails.
+    this.log.push(`${new Date().toLocaleTimeString('en-GB')}  ${redact(line)}`);
     if (this.log.length > MAX_LOG) this.log.shift();
   }
 

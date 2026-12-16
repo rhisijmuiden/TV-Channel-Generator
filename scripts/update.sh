@@ -26,7 +26,9 @@ case "${1:-}" in
     # The panel writes "restore-app <dir>" for a restore; anything else means update.
     REQUEST="$(cat "${2:-}" 2>/dev/null || true)"
     rm -f "${2:-}"
-    [[ "$REQUEST" == restore-app\ * ]] && RESTORE_DIR="${REQUEST#restore-app }"
+    # Only ever the fixed folder the app writes to: the request file is writable by the service user,
+    # so a path taken from it could make root copy and run any folder.
+    [[ "$REQUEST" == restore-app\ * ]] && RESTORE_DIR="${DATA_DIR:-/var/lib/beeldkrant}/restore-app"
     ;;
 esac
 
@@ -59,7 +61,9 @@ install_units() {
 
 # Installs dependencies, fixes ownership, refreshes this command and starts the service.
 finish() {
-  (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund --loglevel=error) || {
+  # --ignore-scripts: no package install script runs as root (none is needed; ssh2 works without its
+  # optional native add-on).
+  (cd "$APP_DIR" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error) || {
     systemctl start "$SERVICE" || true
     die "Installing dependencies failed; Beeldkrant was restarted with the files it has now."
   }

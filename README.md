@@ -372,7 +372,7 @@ Under *Settings → Application* you rename the panel (shown in the menu, on the
 
 ## Backups
 
-Under *Settings → Backups* (admins, and users with the *Backups and restore* permission):
+Under *Settings → Backups* (admins, and users with the *Backups* permission; restoring, downloading and the external location are for admins only):
 
 - **What to back up**: the application (program code, without installed packages), the database (playouts, scenes, schedule, feeds, media list and folders, users and settings) and the media (all files in all folders). Put everything in one archive, or make a separate archive per part so the large media stays apart.
 - **Schedule**: automatic backups on chosen days at a set time (in the time zone from *Settings*), plus a *Back up now* button.
@@ -406,7 +406,7 @@ On first start Beeldkrant creates the user `admin` with a random one-time passwo
 Under *Settings → Users and roles* (admins only) you add, edit, disable and remove users. Every user has one of three roles:
 
 - **Admin** can do everything, including users, SSO, security and backups.
-- **User** can only change the parts you switch on for that person: *Playouts and scenes*, *Media, feeds, input streams and IP cameras*, *Schedule*, *Outputs, routing and starting or stopping the stream*, *Application settings* and *Backups and restore*. Everything else is visible but read only.
+- **User** can only change the parts you switch on for that person: *Playouts and scenes*, *Media, feeds, input streams and IP cameras*, *Schedule*, *Outputs, routing and starting or stopping the stream*, *Application settings* and *Backups* (restoring is for admins only). Everything else is visible but read only.
 - **Read only** can look at everything in the system but change nothing (a banner says so); only their own theme, password and MFA.
 
 Beeldkrant always keeps at least one admin, and you cannot demote or remove yourself. Accounts from older versions are moved over automatically: `editor` becomes *User* with everything except settings and backups, `viewer` becomes *Read only*.
@@ -487,6 +487,8 @@ Environment variables:
 | `BK_FANOUT_PORT` | `29000` | First local UDP port for the stream fan-out (uses this port and up) |
 | `VAAPI_DEVICE` | `/dev/dri/renderD128` | GPU device for VAAPI |
 | `MAX_UPLOAD_MB` | `2048` | Upload size limit |
+| `BK_VIDEO_PREP` | on | `off` skips making uploaded MP4/MOV videos web-ready (faststart, H.264) in the background |
+| `BK_CHROMIUM_FLAGS` | none | Extra Chromium flags for the renderer, e.g. `--enable-features=VaapiVideoDecoder` (only `--flag[=value]` tokens) |
 | `BK_INITIAL_PASSWORD` | random | One-time admin password on first start |
 | `BK_BASE_PATH` | none | Serve everything under this path, e.g. `/channel1` (see below) |
 | `BK_SERVICE_TOKEN` | none | Bearer token that is an admin on `/api` (at least 32 characters) |

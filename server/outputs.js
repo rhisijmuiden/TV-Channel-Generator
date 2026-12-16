@@ -35,6 +35,12 @@ function redact(url) {
     .replace(/(streamid|passphrase)=[^&]+/gi, '$1=…');
 }
 
+// Every address in a log line from ffmpeg, redacted: ffmpeg prints the full URL (stream key included)
+// when it fails, and the log can be read by every logged-in user.
+function redactLine(line) {
+  return String(line).replace(/\b(rtmps?|srt|rtsp|https?):\/\/[^\s'"]+/gi, (u) => redact(u));
+}
+
 // The address an output sends to, or null when it is linked to an account (resolved on start).
 function destination(o) {
   if (o.type === 'custom') return o.url;
@@ -42,12 +48,16 @@ function destination(o) {
   return null;
 }
 
+const RECREATE_MS = 10 * 60 * 1000;
+
 class OutputManager {
   constructor() {
     this.running = {}; // output id -> { source, proc, port, state, stats, error, startedAt, watchUrl, ref, timer, delay, log }
     this.feeds = {}; // source -> { socket, port, slot }
     this.ffmpeg = 'ffmpeg';
     this.nextPort = FANOUT_PORT + 100;
+    this.ports = {}; // output id -> local UDP port of its relay, kept for the life of the process
+    this.recreatedAt = {}; // output id -> when a failing live broadcast was last replaced by a new one
   }
 
   // ---------- fan-out ----------
@@ -146,7 +156,8 @@ class OutputManager {
 
   spawnRelay(id, r) {
     const o = store.get('outputs', id);
-    r.port = r.port || this.nextPort++;
+    // One port per output instead of a new one on every (re)start, so ports never run out.
+    r.port = r.port || this.ports[id] || (this.ports[id] = this.nextPort++);
     const srt = /^srt:/i.test(r.url);
     const args = ['-hide_banner', '-loglevel', 'warning', '-stats',
       '-fflags', '+genpts', '-f', 'mpegts', '-i', `udp://127.0.0.1:${r.port}?fifo_size=1000000&overrun_nonfatal=1&timeout=15000000`,
@@ -183,8 +194,11 @@ class OutputManager {
         if (this.running[id] === r && this.isFeeding(r.source) && cur && cur.enabled) this.spawnRelay(id, r);
       }, r.delay);
       r.delay = Math.min(r.delay * 2, 60000);
-      if (o && o.type !== 'custom' && o.mode !== 'key' && r.delay > 24000) {
-        // A broadcast that kept failing may have ended on the platform's side: make a new one.
+      if (o && o.type !== 'custom' && o.mode !== 'key' && r.delay > 24000 && Date.now() - (this.recreatedAt[id] || 0) > RECREATE_MS) {
+        // A broadcast that kept failing may have ended on the platform's side: make a new one, at most
+        // once per RECREATE_MS, or a broken output would create a broadcast every minute and use up the
+        // platform's API quota. In between it keeps retrying the current one with back-off.
+        this.recreatedAt[id] = Date.now();
         this.startOutput(id).catch(() => {});
       }
     });
@@ -209,7 +223,7 @@ class OutputManager {
   }
 
   log(r, line) {
-    r.log.push(`${new Date().toLocaleTimeString('en-GB')}  ${line}`);
+    r.log.push(`${new Date().toLocaleTimeString('en-GB')}  ${redactLine(line)}`);
     if (r.log.length > MAX_LOG) r.log.shift();
   }
 
@@ -237,5 +251,6 @@ class OutputManager {
 module.exports = new OutputManager();
 module.exports.KEY_URLS = KEY_URLS;
 module.exports.redact = redact;
+module.exports.redactLine = redactLine;
 module.exports.sourceOf = sourceOf;
 module.exports.SCHEDULE = SCHEDULE;

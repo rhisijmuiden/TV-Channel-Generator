@@ -681,10 +681,13 @@
       ),
       h('div', { class: 'card', style: { marginTop: '16px' } }, h('h2', null, 'Renderer log'), logs));
 
+    let onAirId, onAirName;
     async function refresh() {
       try {
-        const [s, settings, playouts, logLines] = await Promise.all([GET('/api/stream'), GET('/api/settings'), GET('/api/playouts'), GET('/api/stream/logs')]);
-        const onAir = playouts.find((p) => p.id === settings.activePlayoutId);
+        const [s, settings, logLines] = await Promise.all([GET('/api/stream'), GET('/api/settings'), GET('/api/stream/logs')]);
+        // The full playouts (every scene and element) are only fetched again when another one goes on air.
+        if (settings.activePlayoutId !== onAirId) { onAirId = settings.activePlayoutId; onAirName = onAirId ? ((await GET('/api/playouts')).find((p) => p.id === onAirId) || {}).name : null; }
+        const onAir = onAirName ? { name: onAirName } : null;
         const cls = { live: 'ok', starting: 'warn', restarting: 'warn', stopped: '', idle: '', error: 'err' }[s.state] || '';
         const missing = ['xvfb', 'chromium', 'ffmpeg'].filter((t) => !s.tools[t]);
         put(statusBox, 
@@ -713,7 +716,7 @@
       } catch (err) { /* shown on next action */ }
     }
     await refresh();
-    const iv = setInterval(refresh, 3000);
+    const iv = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
     cleanup = () => clearInterval(iv);
   }
 
@@ -2288,7 +2291,7 @@
         h('div', { class: 'card stack' }, h('h2', null, 'Accounts'), accountsEl)));
     drawAccounts();
     await refresh();
-    const iv = setInterval(refresh, 3000);
+    const iv = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
     cleanup = () => clearInterval(iv);
   }
 
@@ -2365,7 +2368,7 @@
         h('p', { class: 'hint' }, 'Each output sends one playout. Turned-off outputs are dimmed; their routing is kept for when you turn them on.')));
     drawOnAir();
     drawMatrix();
-    const iv = setInterval(refresh, 4000);
+    const iv = setInterval(() => { if (!document.hidden) refresh(); }, 4000);
     cleanup = () => clearInterval(iv);
   }
 
@@ -2495,7 +2498,7 @@
         h('div', { class: 'card' }, h('h2', null, 'CPU (%)'), lineChart(s.history, (p) => (p.cpu == null ? null : p.cpu * 100), { unit: '%', digits: 0, max: 100 })));
     }
     await refresh();
-    const iv = setInterval(refresh, 5000);
+    const iv = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
     cleanup = () => clearInterval(iv);
   }
 
@@ -3019,6 +3022,8 @@
     const remoteBox = h('div', { class: 'fields' });
     let location = 'local';
     let wasRunning = false;
+    // Restoring, downloading and the external location are for admins (the server enforces this too).
+    const isAdmin = me.user.role === 'admin';
 
     // ----- settings -----
     const secrets = {}; // only sent when typed, so saved passwords never leave the server
@@ -3026,6 +3031,7 @@
       const r = cfg.remote;
       const type = r.type || 'none';
       if (type === 'none') { put(remoteBox, h('p', { class: 'muted wide' }, 'Backups are only kept on this server. Add an external location to keep copies elsewhere.')); return; }
+      if (!isAdmin) { put(remoteBox, h('p', { class: 'muted wide' }, `Backups are copied to ${type.toUpperCase()} server ${r.host || '?'}${r.path ? ` in ${r.path}` : ''}. Only an admin can change the external location.`)); return; }
       const secret = (key, has, placeholder, textarea) => {
         const attrs = { placeholder: has ? 'Saved. Type to replace it.' : placeholder, oninput: (e) => { secrets[key] = e.target.value; } };
         return textarea ? h('textarea', { ...attrs, rows: 4 }) : h('input', { ...attrs, type: 'password', autocomplete: 'new-password' });
@@ -3062,7 +3068,7 @@
       class: `small ${days.has(d) ? 'on' : ''}`,
       onclick: (e) => { days.has(d) ? days.delete(d) : days.add(d); e.target.classList.toggle('on'); cfg.schedule.days = [...days]; },
     }, label)));
-    const testBtn = h('button', { onclick: () => test(testBtn) }, 'Test connection');
+    const testBtn = isAdmin ? h('button', { onclick: () => test(testBtn) }, 'Test connection') : null;
 
     // ----- status, backup now -----
     async function refresh() {
@@ -3100,8 +3106,8 @@
           h('td', null, set.parts.map((p) => h('span', { class: 'badge', style: { marginRight: '4px' } }, PART_LABELS[p]))),
           h('td', null, fmtBytes(set.size)),
           h('td', { style: { textAlign: 'right', whiteSpace: 'nowrap' } },
-            h('button', { class: 'small', onclick: () => restoreDialog(set) }, 'Restore…'),
-            location === 'local' ? set.files.map((f) => h('a', { class: 'btn small', style: { marginLeft: '4px' }, href: `${BASE}/api/backups/download/${encodeURIComponent(f.name)}`, title: f.name }, set.files.length > 1 ? `↓ ${f.parts.map((p) => PART_LABELS[p]).join(', ')}` : '↓ Download')) : null,
+            isAdmin ? h('button', { class: 'small', onclick: () => restoreDialog(set) }, 'Restore…') : null,
+            isAdmin && location === 'local' ? set.files.map((f) => h('a', { class: 'btn small', style: { marginLeft: '4px' }, href: `${BASE}/api/backups/download/${encodeURIComponent(f.name)}`, title: f.name }, set.files.length > 1 ? `↓ ${f.parts.map((p) => PART_LABELS[p]).join(', ')}` : '↓ Download')) : null,
             h('button', { class: 'small ghost', onclick: async () => {
               if (!(await confirmBox(`Delete the backup of ${fmtSetDate(set.id)}${location === 'remote' ? ' from the external location' : ''}?`))) return;
               try { await DEL(`/api/backups/${set.id}?location=${location}`); loadList(); } catch (err) { fail(err); }
@@ -3147,14 +3153,14 @@
           field('Days', dayChips),
           field('Time', bind(cfg.schedule, 'time', () => {}, 'time'), { hint: 'In the time zone set under Settings.' }))),
       h('div', { class: 'card stack', style: { marginTop: '16px' } }, h('h2', null, 'External location'),
-        field('Type', bind(cfg.remote, 'type', drawRemote, 'select', { options: [['none', 'None'], ['ftp', 'FTP'], ['ftps', 'FTPS (FTP over TLS)'], ['sftp', 'SCP / SFTP (SSH)']] })),
+        isAdmin ? field('Type', bind(cfg.remote, 'type', drawRemote, 'select', { options: [['none', 'None'], ['ftp', 'FTP'], ['ftps', 'FTPS (FTP over TLS)'], ['sftp', 'SCP / SFTP (SSH)']] })) : null,
         remoteBox,
         h('div', { class: 'row' }, h('button', { class: 'primary', onclick: save }, 'Save backup settings'), testBtn)),
       h('div', { class: 'card stack', style: { marginTop: '16px' } }, h('h2', null, 'Restore'), tabs, listBox));
     drawRemote();
     refresh();
     loadList();
-    const iv = setInterval(refresh, 2000);
+    const iv = setInterval(() => { if (!document.hidden) refresh(); }, 2000);
     cleanup = () => clearInterval(iv);
   }
 
